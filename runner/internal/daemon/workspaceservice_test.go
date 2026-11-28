@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/blerglab/blerg-ai/runner/internal/protocol"
+	"github.com/blerglab/blerg-ai/runner/internal/shellruntime"
 )
 
 func workspaceServiceFixture(t *testing.T) (*LocalWorkspaceService, protocol.SpawnSession, []WorkspaceSource) {
@@ -112,7 +113,7 @@ func TestWorkspaceSandboxAdmissionRequiresItsOwnCapability(t *testing.T) {
 func TestWorkspaceGuideNamesMembersAndCommitPolicy(t *testing.T) {
 	_, msg, _ := workspaceServiceFixture(t)
 	guide := workspaceGuide(msg.Workspace)
-	if !strings.Contains(guide, "/workspace/one") || !strings.Contains(guide, "Commit in each affected member") || strings.Contains(guide, "/private/") {
+	if !strings.Contains(guide, "Work in the affected member path") || !strings.Contains(guide, "This selection grants no shell permission") || !strings.Contains(guide, "report every commit ID") || !strings.Contains(guide, "Newly discovered repositories are not launch members") || !strings.Contains(guide, "/workspace/one") || !strings.Contains(guide, "Commit in each affected member") || strings.Contains(guide, "/private/") {
 		t.Fatal("invalid runtime workspace guide")
 	}
 }
@@ -201,9 +202,11 @@ JSON
 }
 
 type testWorkspaceAuthority struct {
-	bindErr error
-	stale   bool
-	bound   *protocol.WorkspaceRuntimeBinding
+	bindErr    error
+	stale      bool
+	abortErr   error
+	abortCalls int
+	bound      *protocol.WorkspaceRuntimeBinding
 }
 
 func (a *testWorkspaceAuthority) Launch(_ context.Context, session string, m protocol.WorkspaceManifest, _ string) (protocol.SupervisorLaunch, error) {
@@ -317,6 +320,98 @@ func TestWorkspaceRuntimeBindingAwaitsCASAndFencesResults(t *testing.T) {
 	}
 }
 
+func TestWorkspaceStopAfterBindingAuthorityFailure(t *testing.T) {
+	w, _, _, _ := localWorkspaceFixture(t)
+	a := &testWorkspaceAuthority{stale: true}
+	service := &LocalWorkspaceService{Authority: a, Supervisor: &testWorkspaceSupervisor{}}
+	w.state.SupervisorLaunch, _ = a.Launch(t.Context(), w.state.Session, w.state.Launch, "test-token")
+	w.state.RuntimePreparing, w.state.RuntimeToken, w.state.RuntimeContext = true, "test-token", "test-peer"
+	if err := w.save(); err != nil {
+		t.Fatal(err)
+	}
+	d := &DockerWorkspaceContainer{}
+	if err := service.bindAuthority(t.Context(), w, d, protocol.WorkspaceRoot{Device: 2, Inode: 3}); err == nil {
+		t.Fatal("expected authority failure")
+	}
+	if w.state.Binding != nil || w.state.BindingIntent == nil || w.authorize != nil {
+		t.Fatal("failed binding left inconsistent authority")
+	}
+	if d.ResumeCheck != nil || d.Supervisor != nil || d.SupervisorLaunch != (protocol.SupervisorLaunch{}) {
+		t.Fatal("failed binding left container callbacks")
+	}
+	if err := w.RequestStop(protocol.SessionEnded{Type: "session_ended", SessionID: w.state.Session}); err != nil {
+		t.Fatalf("stop intent rejected after binding failure: %v", err)
+	}
+	sentinel := errors.New("abort reached")
+	a.abortErr = sentinel
+	service.sessions = map[string]*LocalWorkspace{w.state.Session: w}
+	service.TrustedLaunch = func(context.Context, string) (protocol.WorkspaceManifest, error) { return w.state.Launch, nil }
+	service.Results = func(context.Context, string, protocol.WorkspaceRuntimeBinding, []protocol.WorkspaceMemberResult) error {
+		return nil
+	}
+	service.CommitFinal = acknowledgeWorkspaceFinal
+	if err := service.RecoverSession(t.Context(), w.state.Session, func(protocol.SessionEnded) error { t.Fatal("reported before abort"); return nil }); !errors.Is(err, sentinel) || a.abortCalls != 1 {
+		t.Fatalf("recovery did not reach abort: calls=%d err=%v", a.abortCalls, err)
+	}
+}
+
+func TestWorkspaceRegistrationFailureRestoresReadyJournal(t *testing.T) {
+	w, _, _, _ := localWorkspaceFixture(t)
+	a := &testWorkspaceAuthority{}
+	w.state.SupervisorLaunch, _ = a.Launch(t.Context(), w.state.Session, w.state.Launch, "test-token")
+	w.state.RuntimePreparing, w.state.RuntimeToken, w.state.RuntimeContext = true, "test-token", "test-peer"
+	if err := w.save(); err != nil {
+		t.Fatal(err)
+	}
+	// The shell probe deterministically fails without invoking a real Docker service.
+	t.Setenv("PATH", t.TempDir())
+	registry := newWorkspaceSupervisors(shellruntime.NewService(func(shellruntime.RPC) error { return nil }))
+	service := &LocalWorkspaceService{Authority: a, Supervisor: registry}
+	d := &DockerWorkspaceContainer{Session: w.state.Session, ID: strings.Repeat("a", 64), Context: "test-peer"}
+	if err := service.bindAuthority(t.Context(), w, d, protocol.WorkspaceRoot{Device: 2, Inode: 3}); err == nil {
+		t.Fatal("registration unexpectedly succeeded")
+	}
+	saved, err := readPrivateWorkspace(w.record)
+	if err != nil || saved.Binding != nil || saved.BindingIntent == nil || !saved.RuntimePreparing {
+		t.Fatalf("registration failure did not restore pending journal: %v", err)
+	}
+	if _, err := registry.peer(w.state.Session); err == nil || d.coordinator != nil || d.ResumeCheck != nil || d.Supervisor != nil {
+		t.Fatal("registration failure retained runtime callbacks")
+	}
+	if err := w.RequestStop(protocol.SessionEnded{Type: "session_ended", SessionID: w.state.Session}); err != nil {
+		t.Fatalf("stop refused after registration failure: %v", err)
+	}
+}
+
+func TestWorkspaceRegistrationRollbackFailureDoesNotExposePath(t *testing.T) {
+	w, _, _, _ := localWorkspaceFixture(t)
+	a := &testWorkspaceAuthority{}
+	w.state.SupervisorLaunch, _ = a.Launch(t.Context(), w.state.Session, w.state.Launch, "test-token")
+	w.state.RuntimePreparing, w.state.RuntimeToken, w.state.RuntimeContext = true, "test-token", "test-peer"
+	if err := w.save(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	blocked := filepath.Join(t.TempDir(), "CANARY_SECRET")
+	if err := os.WriteFile(blocked, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldHook := workspaceCrashHook
+	workspaceCrashHook = func(stage string) {
+		if stage == "after-runtime-ready-save" {
+			w.record = filepath.Join(blocked, "journal")
+		}
+	}
+	t.Cleanup(func() { workspaceCrashHook = oldHook })
+	registry := newWorkspaceSupervisors(shellruntime.NewService(func(shellruntime.RPC) error { return nil }))
+	service := &LocalWorkspaceService{Authority: a, Supervisor: registry}
+	d := &DockerWorkspaceContainer{Session: w.state.Session, ID: strings.Repeat("a", 64), Context: "test-peer"}
+	err := service.bindAuthority(t.Context(), w, d, protocol.WorkspaceRoot{Device: 2, Inode: 3})
+	if err == nil || !strings.Contains(err.Error(), "workspace binding rollback unavailable") || strings.Contains(err.Error(), "CANARY_SECRET") {
+		t.Fatalf("unsafe rollback error: %v", err)
+	}
+}
+
 func TestWorkspaceRecoveryChecksAuthorityBeforeEffects(t *testing.T) {
 	w, r, storage, _ := localWorkspaceFixture(t)
 	before := false
@@ -396,8 +491,9 @@ func TestP2DockerFolderChildUsesIndependentSandboxClones(t *testing.T) {
 }
 
 func (a *testWorkspaceAuthority) Abort(context.Context, string, protocol.WorkspaceManifest, string, protocol.SupervisorLaunch) error {
+	a.abortCalls++
 	a.bound = nil
-	return nil
+	return a.abortErr
 }
 func (a *testWorkspaceAuthority) Recover(_ context.Context, l protocol.SupervisorLaunch, _ protocol.WorkspaceRuntimeBinding) (protocol.SupervisorLaunch, error) {
 	return l, nil

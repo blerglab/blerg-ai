@@ -23,7 +23,7 @@ type WorkspaceRuntimeAuthority interface {
 	Current(context.Context, protocol.SupervisorLaunch, protocol.WorkspaceRuntimeBinding) error
 }
 
-func (s *LocalWorkspaceService) bindAuthority(ctx context.Context, w *LocalWorkspace, d *DockerWorkspaceContainer, root protocol.WorkspaceRoot) error {
+func (s *LocalWorkspaceService) bindAuthority(ctx context.Context, w *LocalWorkspace, d *DockerWorkspaceContainer, root protocol.WorkspaceRoot) (err error) {
 	launch := w.state.SupervisorLaunch
 	if err := launch.Validate(); err != nil {
 		return err
@@ -41,6 +41,24 @@ func (s *LocalWorkspaceService) bindAuthority(ctx context.Context, w *LocalWorks
 	if err := w.save(); err != nil {
 		return err
 	}
+	// Keep the in-memory journal aligned with the last durable intent if any
+	// subsequent authority or supervisor step fails. Cleanup can then persist
+	// its stop intent and abort the pending runtime by its fenced token.
+	journal := w.state
+	readySaved := false
+	defer func() {
+		if err != nil {
+			w.state = journal
+			w.authorize = nil
+			d.ResumeCheck, d.Supervisor, d.SupervisorLaunch = nil, nil, protocol.SupervisorLaunch{}
+			if readySaved {
+				if saveErr := w.save(); saveErr != nil {
+					logDaemonSessionFailure("workspace binding rollback", w.state.Session, saveErr)
+					err = errors.Join(err, errors.New("workspace binding rollback unavailable"))
+				}
+			}
+		}
+	}()
 	workspaceCrashBoundary("before-runtime-cas")
 	if err := s.Authority.Bind(ctx, launch, binding); err != nil {
 		return err
@@ -55,18 +73,19 @@ func (s *LocalWorkspaceService) bindAuthority(ctx context.Context, w *LocalWorks
 	if err := w.authorize(ctx); err != nil {
 		return err
 	}
-	if registry, ok := s.Supervisor.(*workspaceSupervisors); ok {
-		if err := registry.register(ctx, w.state, d); err != nil {
-			return err
-		}
-	}
 	w.state.RuntimePreparing = false
 	w.state.BindingIntent = nil
 	workspaceCrashBoundary("before-runtime-ready-save")
 	if err := w.save(); err != nil {
 		return err
 	}
+	readySaved = true
 	workspaceCrashBoundary("after-runtime-ready-save")
+	if registry, ok := s.Supervisor.(*workspaceSupervisors); ok {
+		if err := registry.register(ctx, w.state, d); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

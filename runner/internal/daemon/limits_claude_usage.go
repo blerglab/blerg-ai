@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"sync"
 	"time"
@@ -27,11 +28,11 @@ import (
 // or enterprise account (for which five_hour and seven_day are null); only those are decoded, and
 // only shares and reset times are kept of them (see claudeUsageWindows).
 //
-// The sign-in is the CLI's, in ~/.claude/.credentials.json (claudeAiOauth).
-// This source only ever reads that file: it takes the access token and its
-// expiry, never the refresh token; it never refreshes the token and never
-// writes the file. The token goes to Anthropic in that one header and nowhere
-// else: it is not kept between reads, logged or sent to the Blerg server.
+// The sign-in is the CLI's claudeAiOauth credential, in the macOS login
+// Keychain or a protected credential file. This source takes the access token
+// and expiry, never the refresh token; it never refreshes or writes the login.
+// The token goes to Anthropic in that one header and nowhere else: it is not
+// kept between reads, logged or sent to the Blerg server.
 //
 // Neither the endpoint nor the file is a documented API: both are the CLI's
 // internals and may change. When they do, reads fail, the tracker logs it
@@ -39,8 +40,8 @@ import (
 //
 //   - Not installed (no `claude` on PATH), or no claudeAiOauth block (an API
 //     key, another provider): nothing, quietly.
-//   - No credential file (a macOS Keychain login, a token in the daemon's
-//     environment): nothing, logged once.
+//   - No credential file or Keychain item: nothing, logged once.
+//   - A locked or inaccessible Keychain: nothing, logged once until restart.
 //   - The file readable by anyone but its owner: not read (logged once).
 //   - The token past its expiry: no call until the file changes (the CLI
 //     refreshes it as it runs). Logged once.
@@ -64,9 +65,16 @@ const (
 
 // claudeUsageSource reads Claude's windows. Safe for concurrent use.
 type claudeUsageSource struct {
-	credPath  func() string // "" when the home directory is unknown
-	url       string
-	userAgent string
+	credPath           func() string // "" when the home directory is unknown
+	credentialReader   func(context.Context, string) (claudeCredential, error)
+	platform           string
+	securityCommand    string
+	keychainDisabled   bool
+	keychainAccess     *keychainAccess
+	keychainIdentity   func() (string, string, error)
+	loggedCustomConfig bool
+	url                string
+	userAgent          string
 	// allowPlainHTTP lets tests use an http:// fake endpoint; the daemon only ever calls https.
 	allowPlainHTTP bool
 	client         *http.Client
@@ -89,11 +97,19 @@ func newClaudeUsageSource(version string) *claudeUsageSource {
 	}
 	return &claudeUsageSource{
 		credPath: func() string {
-			if h := homeDir(); h != "" {
-				return filepath.Join(h, ".claude", ".credentials.json")
+			h := homeDir()
+			if runtime.GOOS == "darwin" {
+				if systemHome, _, err := systemKeychainIdentity(); err == nil {
+					h = systemHome
+				}
+			}
+			if h != "" {
+				return filepath.Join(claudeUserConfigDir(nil, h), ".credentials.json")
 			}
 			return ""
 		},
+		credentialReader: func(_ context.Context, path string) (claudeCredential, error) { return readClaudeCredential(path) },
+		platform:         runtime.GOOS, securityCommand: "/usr/bin/security", keychainAccess: defaultKeychainAccess, keychainIdentity: systemKeychainIdentity,
 		url:       claudeUsageURL,
 		userAgent: claudeUsageUA + "/" + version,
 		client: &http.Client{
@@ -158,10 +174,47 @@ func (s *claudeUsageSource) read(ctx context.Context) ([]protocol.UsageWindow, e
 	if path == "" {
 		return nil, quiet("no home directory")
 	}
-	cred, err := readClaudeCredential(path)
+	var cred claudeCredential
+	var err error
+	keychainHome, account := "", ""
+	useKeychain := s.platform == "darwin" && !s.keychainDisabled
+	if useKeychain {
+		keychainHome, account, err = s.keychainIdentity()
+		if err != nil {
+			return nil, quiet("keychain identity unavailable")
+		}
+	}
+	useKeychain = useKeychain && defaultClaudeConfig(keychainHome)
+	if useKeychain {
+		cred, err = s.keychainAccess.credential(ctx, s.securityCommand, keychainHome, account)
+		if errors.Is(err, errKeychainMissing) {
+			cred, err = s.credentialReader(ctx, path)
+		}
+	} else {
+		if s.platform == "darwin" && !s.keychainDisabled {
+			if !s.loggedCustomConfig {
+				s.loggedCustomConfig = true
+				s.logf("claude usage meter: custom Claude config directory; Keychain lookup disabled")
+			}
+		}
+		cred, err = s.credentialReader(ctx, path)
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return nil, quiet("keychain lookup canceled")
+	}
+	if errors.Is(err, errKeychainTimeout) || errors.Is(err, errKeychainUnavailable) || errors.Is(err, errKeychainInvalid) {
+		if errors.Is(err, errKeychainInvalid) {
+			s.logOnce("Keychain credential is invalid")
+		}
+		return nil, quiet("keychain unavailable")
+	}
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		s.logOnce("no ~/.claude/.credentials.json (an API key, a macOS Keychain login or a token in the daemon's environment has no file to read); meter off")
+		if useKeychain {
+			s.logOnce("Keychain item and credential file not found; meter unavailable")
+		} else {
+			s.logOnce("no ~/.claude/.credentials.json; no Claude OAuth credential to read")
+		}
 		return nil, quiet("no credential file")
 	case errors.Is(err, errCredentialMode):
 		s.logOnce(fmt.Sprintf("~/.claude/.credentials.json is readable by other users (%v); not reading it", err))

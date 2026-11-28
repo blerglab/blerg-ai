@@ -13,6 +13,16 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// workspaceCleanupPendingSQL is shared by status, explicit stop and retry.
+// An aborted launch still owns cleanup until any final receipt is committed.
+const workspaceCleanupPendingSQL = `EXISTS(SELECT 1 FROM local_workspace_authority WHERE session_id=sessions.id AND stop_requested AND final_digest IS NULL) AND NOT EXISTS(SELECT 1 FROM local_workspace_authority WHERE session_id=sessions.id AND final_digest IS NOT NULL)`
+
+func (a *API) workspaceCleanupPending(ctx context.Context, id string) (bool, error) {
+	var pending bool
+	err := a.dbPool.QueryRow(ctx, `SELECT `+workspaceCleanupPendingSQL+` FROM sessions WHERE id=$1`, id).Scan(&pending)
+	return pending, err
+}
+
 func (a *API) requestLocalWorkspaceStop(ctx context.Context, id string, end db.SessionEnd, strict bool) error {
 	var complete bool
 	err := db.WithRuntimeLaunchFenceRetry(ctx, a.dbPool, id, func(ctx context.Context) error {
@@ -24,7 +34,10 @@ func (a *API) requestLocalWorkspaceStop(ctx context.Context, id string, end db.S
 		return err
 	}
 	if complete {
-		return a.hub.completeLocalWorkspaceFinal(ctx, a.dbPool, id)
+		if err := retryWorkspaceFinalEffects(ctx, func() error { return a.hub.completeLocalWorkspaceFinal(ctx, a.dbPool, id) }); err != nil {
+			return err
+		}
+		return a.finishSessionStop(ctx, id, end, strict, true)
 	}
 	// Rows/tokens already revoke read/admission. Only cleanup RPCs survive.
 	if dc := a.hub.FindDaemonForSession(id); dc != nil {
@@ -33,30 +46,56 @@ func (a *API) requestLocalWorkspaceStop(ctx context.Context, id string, end db.S
 			return fmt.Errorf("desktop cleanup queue full; stop retained")
 		}
 	}
+	if strict && a.hub.FindDaemonForSession(id) == nil {
+		return fmt.Errorf("workspace cleanup is pending and its daemon is unavailable; all work is retained")
+	}
 	if strict {
-		// Stop admission is already closed, but a stop request is not a final
-		// receipt. Wait outside the runtime launch fence so the daemon can
-		// commit cleanup while this first discard request is still in flight.
-		wait, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		tick := time.NewTicker(25 * time.Millisecond)
-		defer tick.Stop()
-		for {
-			var settled bool
-			if err := a.dbPool.QueryRow(wait, `SELECT final_digest IS NOT NULL FROM local_workspace_authority WHERE session_id=$1 AND NOT aborted`, id).Scan(&settled); err != nil {
-				return err
-			}
-			if settled {
-				return a.hub.completeLocalWorkspaceFinal(wait, a.dbPool, id)
-			}
-			select {
-			case <-wait.Done():
-				return fmt.Errorf("desktop cleanup pending; stop retained: %w", wait.Err())
-			case <-tick.C:
-			}
-		}
+		return a.waitLocalWorkspaceCleanup(ctx, id)
 	}
 	return nil
+}
+
+// Wait without holding the launch fence; the aborted launch can be replaced by
+// a cleanup-only incarnation before its final receipt arrives.
+func (a *API) waitLocalWorkspaceCleanup(ctx context.Context, id string) error {
+	wait, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	tick := time.NewTicker(25 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		pending, err := a.workspaceCleanupPending(wait, id)
+		if err != nil {
+			return err
+		}
+		if !pending {
+			return retryWorkspaceFinalEffects(wait, func() error { return a.hub.completeLocalWorkspaceFinal(wait, a.dbPool, id) })
+		}
+		select {
+		case <-wait.Done():
+			return fmt.Errorf("desktop cleanup pending; stop retained: %w", wait.Err())
+		case <-tick.C:
+		}
+	}
+}
+
+// Completion effects are idempotent and fenced against another finalizer.
+func retryWorkspaceFinalEffects(ctx context.Context, complete func() error) error {
+	tick := time.NewTicker(25 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := complete()
+		if !errors.Is(err, db.ErrLimitResumeBusy) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+		}
+	}
 }
 
 // Receipt delivery never depends on a later raw notification. The final journal
@@ -84,7 +123,7 @@ func (h *Hub) completeLocalWorkspaceFinal(ctx context.Context, pool *pgxpool.Poo
 	})
 }
 func (a *API) reconcileLocalWorkspaceFinals(ctx context.Context) {
-	stops, err := a.dbPool.Query(ctx, `SELECT session_id::text FROM local_workspace_authority WHERE NOT aborted AND stop_requested AND final_digest IS NULL LIMIT 128`)
+	stops, err := a.dbPool.Query(ctx, `SELECT sessions.id::text FROM sessions JOIN (SELECT DISTINCT session_id FROM local_workspace_authority WHERE stop_requested) AS candidates ON candidates.session_id=sessions.id WHERE `+workspaceCleanupPendingSQL+` LIMIT 128`)
 	if err == nil {
 		var ids []string
 		for stops.Next() {

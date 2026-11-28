@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # install/desktop/daemon/install.sh — install, remove, or check the blerg-runner
 # daemon as a host service. The daemon is NOT containerized: it drives your
-# local `claude` CLI and tmux directly, so it has to run on the host, as you.
+# local engine CLI directly, so it has to run on the host, as you.
 #
 # Supported: systemd --user (Linux), launchd (macOS). Anything else: see
 # ../DAEMON.md for the manual (run-it-in-a-terminal) fallback.
@@ -90,10 +90,30 @@ case "$CMD" in
     usage >&2
     exit 1 ;;
 esac
+# Hold one operation lock through service bootstrap; status and the daemon never lock.
+if { [ "$CMD" = install ] || [ "$CMD" = uninstall ] || [ "$CMD" = import-credential ] || [ "$CMD" = refresh-path ]; } && [ "$(uname -s)" = Darwin ]; then
+  require_desktop_python
+  STATE_LOCK_HELPER="$PWD/../state_symlink.py"
+  inherited_owner="${BLERG_STATE_OPERATION_OWNER:-${BLERG_STATE_UNINSTALL_OWNER:-}}"
+  inherited_kind="${BLERG_STATE_OPERATION_KIND:-uninstall}"
+  if [ -z "$inherited_owner" ] || ! python3 "$STATE_LOCK_HELPER" --lock-owned "$HOME" "$inherited_owner" "$inherited_kind"; then
+    python3 "$STATE_LOCK_HELPER" --lock-acquire "$HOME" "$$" "$CMD" || exit 1
+    STATE_LOCK_ACQUIRED=1
+    trap 'python3 "$STATE_LOCK_HELPER" --lock-release "$HOME" "$$" || true' EXIT
+    trap 'exit 1' HUP INT TERM
+  fi
+fi
 shift
+case "$CMD" in
+  install|preflight|import-credential) require_desktop_python ;;
+esac
 if [ "$CMD" = import-credential ]; then
   [ "$#" -eq 1 ] || { usage >&2; exit 1; }
-  python3 "$PWD/enroll.py" --import "$1" "${BLERG_RUNNER_DAEMON_STATE_DIR:-$HOME/.blerg-runner-daemon}"
+  import_state="${BLERG_RUNNER_DAEMON_STATE_DIR:-$HOME/.blerg-runner-daemon}"
+  if [ -z "${BLERG_RUNNER_DAEMON_STATE_DIR:-}" ] && [ "$(uname -s)" = Darwin ]; then
+    import_state="$(python3 "$PWD/../state_symlink.py" "$HOME")" || exit 1
+  fi
+  python3 "$PWD/enroll.py" --import "$1" "$import_state"
   exit $?
 fi
 ASSUME_YES=0
@@ -198,6 +218,16 @@ env_val() {
   printf '%s' "$v"
 }
 
+# Select a fresh macOS default before any daemon state consumer runs. Explicit
+# paths retain their existing meaning and never touch the default alias.
+DAEMON_RESOLVED_STATE=""
+if [ "$OS" = Darwin ] && [ -z "${BLERG_RUNNER_DAEMON_STATE_DIR:-}" ] && [ -z "$(env_val BLERG_RUNNER_DAEMON_STATE_DIR)" ]; then
+  case "$CMD" in
+    install) DAEMON_RESOLVED_STATE="$(python3 "$DESKTOP_DIR/state_symlink.py" --prepare "$HOME")" || exit 1 ;;
+    refresh-path|status) DAEMON_RESOLVED_STATE="$(python3 "$DESKTOP_DIR/state_symlink.py" "$HOME")" || exit 1 ;;
+  esac
+fi
+
 # A new desktop added with --enroll needs no desktop stack here: start a private .env for its
 # settings, and keep the server it was pointed at so a later reinstall dials the same one.
 if [ "$CMD" = install ] && [ -n "$ENROLL_CODE" ]; then
@@ -282,7 +312,7 @@ EOF
   elif command -v docker >/dev/null 2>&1; then
     # No suitable host go — build inside a matching container instead. Only
     # the BUILD is containerized; the resulting binary runs directly on the
-    # host (it needs host tmux/claude/network). It runs as you (--user), like
+    # host (it needs host engine login and network). It runs as you (--user), like
     # scripts/go.sh, so bin/ stays yours: that needs a writable HOME and
     # module/build caches, which the image doesn't give a non-root uid.
     mkdir -p "$HOME/.cache/blerg-go" "$HOME/.cache/blerg-gocache"
@@ -305,7 +335,9 @@ EOF
 build_workspace_worker_image_if_missing() {
   local protocol
   protocol="$(docker image inspect --format '{{index .Config.Labels "org.blerg.workspace-worker-protocol"}}' blerg-workspace-worker:latest 2>/dev/null || true)"
-  [ "$protocol" = 3 ] && return 0
+  # The worker decoder rejects unknown request fields; protocol-3 images may
+  # predate QuotaKey and PackStream and cannot be reused by this daemon.
+  [ "$protocol" = 4 ] && return 0
   blerg_step "Building the contained workspace worker image..."
   if docker build -f "$RUNNER_DIR/Dockerfile.workspace-worker" -t blerg-workspace-worker:latest "$REPO_ROOT"; then
     return 0
@@ -401,6 +433,8 @@ put_binary_in_place() {
   if [ "$1" = 1 ]; then
     BLERG_RUNNER_DAEMON_STATE_DIR="$(daemon_state_dir)" "$NEW_BIN_PATH" prepare-update || true
   fi
+  # Replacing the pathname leaves a running keeper's executable inode usable.
+  # Keeper authentication, custody and replacement are background maintenance.
   mv -f "$NEW_BIN_PATH" "$BIN_PATH"
 }
 
@@ -411,7 +445,25 @@ put_binary_in_place() {
 # restart cut off why it happened; without it they are told
 # the daemon stopped unexpectedly. Nothing when no daemon was running. Never
 # fatal: a marker that cannot be written only changes those words.
-daemon_state_dir() { local configured; configured="${BLERG_RUNNER_DAEMON_STATE_DIR:-$(env_val BLERG_RUNNER_DAEMON_STATE_DIR)}"; printf '%s' "${configured:-$HOME/.blerg-runner-daemon}"; }
+daemon_state_dir() { local configured; configured="${BLERG_RUNNER_DAEMON_STATE_DIR:-$(env_val BLERG_RUNNER_DAEMON_STATE_DIR)}"; printf '%s' "${configured:-${DAEMON_RESOLVED_STATE:-$HOME/.blerg-runner-daemon}}"; }
+INSTALL_FINISHED=0
+install_exit() {
+  local rc=$?
+  if declare -F remove_token_check_files >/dev/null; then remove_token_check_files; fi
+  if [ "$CMD" = install ] && [ "$INSTALL_FINISHED" = 0 ]; then
+    if [ -x "$BIN_PATH" ]; then
+      BLERG_RUNNER_DAEMON_STATE_DIR="$(daemon_state_dir)" "$BIN_PATH" cancel-update >/dev/null 2>&1 || true
+    fi
+    if [ "$rc" -ne 0 ]; then
+      blerg_step "Daemon install failed (exit $rc); update handoff canceled. Check the preceding build, file operation, or daemon service error and retry. Keeper setup warnings do not prevent daemon installation."
+    fi
+  fi
+  if [ "${STATE_LOCK_ACQUIRED:-0}" = 1 ]; then
+    python3 "$STATE_LOCK_HELPER" --lock-release "$HOME" "$$" || true
+  fi
+  return 0
+}
+trap install_exit EXIT
 # Bind the original live tool call before a long build or a detached launch can
 # outlive it. The running daemon observes the helper's actual process ancestry.
 if [ "$CMD" = install ] && [ -x "$BIN_PATH" ]; then
@@ -524,7 +576,6 @@ RESTART_MARK=""
 remove_token_check_files() {
   rm -f "${TOKEN_CHECK_HDR:-}" "${TOKEN_CHECK_BODY:-}" "${TOKEN_CHECK_BODY:+$TOKEN_CHECK_BODY.err}" "${RESTART_MARK:-}"
 }
-trap remove_token_check_files EXIT
 
 token_refused_box() { # what was refused, where the token comes from, how to fix it
   blerg_box "daemon token refused" <<EOF
@@ -695,6 +746,8 @@ require_env_file() {
 
 render_placeholders() {
   local service_token="$DAEMON_TOKEN"
+  local keeper_cgroup="${BLERG_HOST_SHELL_CGROUP:-$(env_val BLERG_HOST_SHELL_CGROUP)}"
+  [ "$keeper_cgroup" = 1 ] || keeper_cgroup=0
   # Person credentials are loaded only from the private state file.
   case "$service_token" in bdt_*) service_token="" ;; esac
   # Reads a template on stdin, writes the substituted result to stdout.
@@ -703,6 +756,8 @@ render_placeholders() {
       -e "s#__SERVER_URL__#$SERVER_URL#g" \
       -e "s#__DAEMON_TOKEN__#$service_token#g" \
       -e "s#__REPOS_ROOT__#$REPOS_ROOT#g" \
+      -e "s#__DAEMON_STATE_DIR__#$(daemon_state_dir)#g" \
+      -e "s#__HOST_SHELL_CGROUP__#$keeper_cgroup#g" \
       -e "s#__LOG_DIR__#$LOG_DIR#g"
 }
 
@@ -711,7 +766,7 @@ render_placeholders() {
 # putting one in install/desktop/.env and re-running `install.sh install`
 # (or blerg-up.sh) bakes it into the unit/plist. The daemon itself never
 # reads .env — only its service environment.
-OPTIONAL_DAEMON_ENV="BLERG_RUNNER_DAEMON_STATE_DIR BLERG_RUNNER_DAEMON_NAME BLERG_RUNNER_PROVISION_CLAUDE_MD BLERG_RUNNER_ALLOW_HOST_CREDENTIAL_CLONE BLERG_RUNNER_CLAUDE_USAGE"
+OPTIONAL_DAEMON_ENV="BLERG_RUNNER_DAEMON_STATE_DIR BLERG_RUNNER_DAEMON_NAME BLERG_RUNNER_PROVISION_CLAUDE_MD BLERG_RUNNER_ALLOW_HOST_CREDENTIAL_CLONE BLERG_RUNNER_CLAUDE_USAGE BLERG_HOST_SHELL_CGROUP"
 daemon_extra_env() {
   local k v
   if [ -n "${OAUTH_TOKEN:-}" ]; then printf 'CLAUDE_CODE_OAUTH_TOKEN=%s\n' "$OAUTH_TOKEN"; fi
@@ -746,7 +801,8 @@ xml_escape() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>
 # daemon even after you log in to it. install and refresh-path give the service
 # your login shell's PATH instead, merged with the usual defaults: only
 # absolute folders made of plain path characters (no quotes, spaces, %, $ or
-# ..), each once, at most 64. A PATH holds folder names, never secrets.
+# ..), each once, at most 64. Interior repeated slashes are normalized before
+# filtering. A PATH holds folder names, never secrets.
 
 # login_shell: your login shell ($SHELL, else your passwd entry), else /bin/sh.
 login_shell() {
@@ -787,8 +843,10 @@ login_shell_path() {
 # merge_service_path PATH...: the colon lists, in order, as one clean PATH.
 merge_service_path() {
   printf '%s\n' "$@" | tr ':' '\n' | awk '
-    { sub(/\/+$/, "") }
-    /^\/[A-Za-z0-9\/._+@,~-]*$/ && $0 !~ /\/\.\.(\/|$)/ && $0 !~ /\/\// && !seen[$0]++ && n < 64 { out = out (n++ ? ":" : "") $0 }
+    # Leading // has implementation-defined meaning; keep rejecting it.
+    /^\/\// { next }
+    { gsub(/\/+/, "/"); sub(/\/$/, "") }
+    /^\/[A-Za-z0-9\/._+@,~-]*$/ && $0 !~ /\/\.\.(\/|$)/ && !seen[$0]++ && n < 64 { out = out (n++ ? ":" : "") $0 }
     END { print out }'
 }
 
@@ -829,9 +887,12 @@ save_login_path() {
 }
 
 claude_already_logged_in() {
-  # Linux only: `claude` stores its login at ~/.claude/.credentials.json. This
-  # is an internal format, not a documented API — never treat a failed check
-  # as "not logged in", only as "can't tell" (falls through to asking).
+  # On macOS, hostcheck uses Keychain metadata without reading its password.
+  # On Linux, the CLI's credential file is an internal format. A failed check
+  # means only "can't tell" and falls through to asking.
+  if [ "$OS" = "Darwin" ]; then
+    [ "$(claude_login_state)" = ready ]; return
+  fi
   [ "$OS" = "Linux" ] || return 1
   local cred="$HOME/.claude/.credentials.json"
   [ -s "$cred" ] || return 1
@@ -1123,7 +1184,19 @@ EOF
   render_placeholders < "$SERVICE_NAME.service.tmpl" | replace_marker_line __EXTRA_ENV__ "$extra_lines" > "$UNIT_PATH"
   chmod 600 "$UNIT_PATH"
 
+  # The keeper is a mode of the same atomic-installed binary. Init preserves
+  # existing identities and refuses partial/corrupt state instead of rotating.
+  if ! BLERG_RUNNER_DAEMON_STATE_DIR="$(daemon_state_dir)" "$BIN_PATH" shell-keeper init; then
+    blerg_step "Warning: host shells are unavailable because keeper initialization failed. The daemon and agents will still start. Preserve keeper keys and live custody; follow the repair instructions above, then retry keeper setup."
+  fi
+  render_placeholders < blerg-shell-keeper.service.tmpl > "$UNIT_DIR/blerg-shell-keeper.service"
+  chmod 600 "$UNIT_DIR/blerg-shell-keeper.service"
+
   systemctl --user daemon-reload
+  # Queue keeper startup independently; daemon restart never waits for readiness.
+  if ! systemctl --user enable --now --no-block blerg-shell-keeper.service; then
+    blerg_step "Warning: host shells are unavailable because the keeper could not start. The daemon and agents will still start. Preserve keeper keys and live custody; repair the keeper service and retry."
+  fi
   systemctl --user enable "$SERVICE_NAME.service"
   note_planned_restart
   mark_restart
@@ -1161,7 +1234,34 @@ remove_provisioned_links() {
   local pair link rel got dir
   for pair in \
     "$HOME/.local/bin/blerg-runner|.claude/skills/session-messaging/blerg-runner" \
-    "$HOME/.claude/skills/managing-tickets|skills/managing-tickets"; do
+    "$HOME/.claude/skills/managing-tickets|skills/managing-tickets" \
+    "$HOME/.codex/skills/managing-tickets|skills/managing-tickets" \
+    "$HOME/.agents/skills/managing-tickets|skills/managing-tickets" \
+    "$HOME/.hermes/skills/managing-tickets|skills/managing-tickets" \
+    "$HOME/.claude/skills/coordinating|skills/coordinating" \
+    "$HOME/.codex/skills/coordinating|skills/coordinating" \
+    "$HOME/.agents/skills/coordinating|skills/coordinating" \
+    "$HOME/.hermes/skills/coordinating|skills/coordinating" \
+    "$HOME/.claude/skills/test-driven-development|skills/test-driven-development" \
+    "$HOME/.codex/skills/test-driven-development|skills/test-driven-development" \
+    "$HOME/.agents/skills/test-driven-development|skills/test-driven-development" \
+    "$HOME/.hermes/skills/test-driven-development|skills/test-driven-development" \
+    "$HOME/.claude/skills/ux-design|skills/ux-design" \
+    "$HOME/.claude/skills/planning|skills/planning" \
+    "$HOME/.codex/skills/ux-design|skills/ux-design" \
+    "$HOME/.codex/skills/planning|skills/planning" \
+    "$HOME/.agents/skills/ux-design|skills/ux-design" \
+    "$HOME/.agents/skills/planning|skills/planning" \
+    "$HOME/.hermes/skills/ux-design|skills/ux-design" \
+    "$HOME/.hermes/skills/planning|skills/planning" \
+    "$HOME/.claude/skills/test-timing|skills/test-timing" \
+    "$HOME/.codex/skills/test-timing|skills/test-timing" \
+    "$HOME/.agents/skills/test-timing|skills/test-timing" \
+    "$HOME/.hermes/skills/test-timing|skills/test-timing" \
+    "$HOME/.claude/skills/product-phase|skills/product-phase" \
+    "$HOME/.codex/skills/product-phase|skills/product-phase" \
+    "$HOME/.agents/skills/product-phase|skills/product-phase" \
+    "$HOME/.hermes/skills/product-phase|skills/product-phase"; do
     link="${pair%%|*}"; rel="${pair#*|}"
     [ -L "$link" ] || continue
     got="$(readlink "$link")"
@@ -1180,7 +1280,9 @@ uninstall_systemd() {
   # If Windows is inaccessible, leave the service installed and explain repair.
   if is_wsl; then wsl_startup disable || return 1; fi
   systemctl --user disable --now "$SERVICE_NAME.service" 2>/dev/null || true
+  systemctl --user disable --now blerg-shell-keeper.service 2>/dev/null || true
   rm -f "$HOME/.config/systemd/user/$SERVICE_NAME.service"
+  rm -f "$HOME/.config/systemd/user/blerg-shell-keeper.service"
   systemctl --user daemon-reload
   remove_provisioned_links
   blerg_ok "Removed."
@@ -1356,7 +1458,20 @@ launchd_daemon_pid() { with_timeout 3 launchctl print "gui/$(id -u)/dev.blerg.ru
 
 uninstall_launchd() {
   LABEL="dev.blerg.runner-daemon"
-  launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/$LABEL.plist" 2>/dev/null || true
+  local uid domain proof_state proof_plan proof_missing proof_override
+  uid="$(id -u)"
+  domain="gui/$uid"
+  proof_plan="$(python3 "$DESKTOP_DIR/state_symlink.py" --purge-plan "$HOME" "${BLERG_RUNNER_DAEMON_STATE_DIR:-}" "$ENV_FILE")" || return 1
+  proof_state="$(python3 -c 'import json,os,sys; p=json.loads(sys.argv[1]); path=p.get("target",p["alias"]); print(os.path.abspath(path) if p["kind"] == "override" and p.get("target_missing") else os.path.realpath(path))' "$proof_plan")" || return 1
+  proof_missing="$(python3 -c 'import json,sys; p=json.loads(sys.argv[1]); print(int(p["kind"] == "missing" or bool(p.get("target_missing"))))' "$proof_plan")" || return 1
+  proof_override="$(python3 -c 'import json,sys; print(int(json.loads(sys.argv[1])["kind"] == "override"))' "$proof_plan")" || return 1
+  if ! with_timeout 3 launchctl print "$domain" >/dev/null 2>&1; then
+    blerg_fail "Cannot confirm the daemon stopped: launchd domain $domain is unavailable. Close the daemon, check 'launchctl print $domain', then rerun ./uninstall.sh --purge."
+    return 1
+  fi
+  with_timeout 3 launchctl bootout "$domain" "$HOME/Library/LaunchAgents/$LABEL.plist" >/dev/null 2>&1 || true
+  python3 "$DESKTOP_DIR/state_symlink.py" --wait-launchd "$uid" "$HOME/Library/LaunchAgents/$LABEL.plist" || return 1
+  python3 "$DESKTOP_DIR/state_symlink.py" --prove-stopped "$proof_state" "$uid" "$proof_missing" "$proof_override" || return 1
   rm -f "$HOME/Library/LaunchAgents/$LABEL.plist"
   remove_provisioned_links
   blerg_ok "Removed."
@@ -1395,7 +1510,7 @@ ensure_systemd_user_session() {
   if command -v sudo >/dev/null 2>&1; then
     blerg_step "No systemd --user session for this account — starting one (needs sudo)..."
     sudo systemctl start "user@$(id -u).service" >/dev/null 2>&1 || true
-    sudo loginctl enable-linger "$USER" >/dev/null 2>&1 || true
+    sudo loginctl enable-linger "$(id -un)" >/dev/null 2>&1 || true
   fi
 
   systemctl --user show-environment >/dev/null 2>&1 && return 0
@@ -1471,3 +1586,4 @@ EOF
     exit 1
     ;;
 esac
+INSTALL_FINISHED=1

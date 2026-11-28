@@ -80,6 +80,36 @@ out="$(run_pf "$tmp/bin-mac" "$tmp/h0")"
 grep -q 'could not verify' <<<"$out" || t "darwin: expected 'could not verify'"
 grep -q 'no coding engine is ready' <<<"$out" && t "darwin: must not say missing"
 
+# Metadata-only Keychain lookup counts a GUI login without reading its password.
+printf '%s\n' '#!/bin/sh' '[ "$1" = find-generic-password ] && [ "$2" = -s ] && [ "$3" = "Claude Code-credentials" ] && [ "$4" = -a ] && [ "$6" = "$HOME/Library/Keychains/login.keychain-db" ] && [ "$#" = 6 ]' > "$tmp/bin-mac/security"
+chmod +x "$tmp/bin-mac/security"
+out="$(run_pf "$tmp/bin-mac" "$tmp/h0")"
+[ -z "$out" ] || t "darwin: accessible Keychain metadata should count as ready"
+
+# A locked Keychain must not fall back to a stale file or print diagnostics.
+printf '%s\n' '#!/bin/sh' 'echo secret-canary >&2' 'exit 51' > "$tmp/bin-mac/security"
+chmod +x "$tmp/bin-mac/security"
+mkdir -p "$tmp/h-mac/.claude"
+printf '%s' '{"claudeAiOauth":{"accessToken":"fixture"}}' > "$tmp/h-mac/.claude/.credentials.json"
+out="$(run_pf "$tmp/bin-mac" "$tmp/h-mac" 2>&1)"
+grep -q 'could not verify' <<<"$out" || t "darwin: locked Keychain must remain unverified"
+grep -q 'secret-canary' <<<"$out" && t "darwin: Keychain diagnostics leaked"
+
+# An absent item and absent file is a missing login, not an unverified Keychain.
+printf '%s\n' '#!/bin/sh' 'exit 44' > "$tmp/bin-mac/security"
+chmod +x "$tmp/bin-mac/security"
+out="$(run_pf "$tmp/bin-mac" "$tmp/h0")"
+grep -q 'no coding engine is ready' <<<"$out" || t "darwin: missing item and file should be missing"
+
+# A successful fake would write a marker if a custom directory queried it.
+printf '%s\n' '#!/bin/sh' "printf x > '$tmp/keychain-called'" 'exit 0' > "$tmp/bin-mac/security"
+chmod +x "$tmp/bin-mac/security"
+# A custom Claude directory must not borrow the default file or Keychain.
+mkdir -p "$tmp/custom-claude"
+out="$(run_pf "$tmp/bin-mac" "$tmp/h-mac" "CLAUDE_CONFIG_DIR=$tmp/custom-claude")"
+grep -q 'could not verify' <<<"$out" || t "darwin: custom directory borrowed default login"
+[ ! -e "$tmp/keychain-called" ] || t "darwin: custom directory queried the default Keychain"
+
 # --- argument handling
 out="$(./blerg-up.sh --help 2>&1)"; rc=$?
 [ "$rc" = 0 ] || t "blerg-up --help exit $rc"
@@ -98,6 +128,24 @@ out="$(./daemon/install.sh 2>&1)"; rc=$?
 mkbin "$tmp/bin-nocurl"
 out="$(PATH="$tmp/bin-nocurl" ./blerg-up.sh --no-daemon 2>&1)"; rc=$?
 [ "$rc" != 0 ] && grep -q "curl isn't installed" <<<"$out" || t "missing curl not reported (rc=$rc)"
+
+# --- Python is needed for personal desktop enrollment, before any Docker work.
+mkbin "$tmp/bin-nopython" curl docker
+rm "$tmp/bin-nopython/python3"
+cat > "$tmp/bin-nopython/docker" <<'EOS'
+#!/bin/sh
+echo called >> "$STUB_DOCKER_LOG"
+exit 1
+EOS
+chmod +x "$tmp/bin-nopython/docker"
+for script in ./blerg-up.sh './daemon/install.sh preflight' './daemon/install.sh install'; do
+  : > "$tmp/python-docker.log"
+  # Word splitting supplies the daemon subcommand; paths above have no spaces.
+  out="$(PATH="$tmp/bin-nopython" STUB_DOCKER_LOG="$tmp/python-docker.log" $script 2>&1)"; rc=$?
+  [ "$rc" != 0 ] && grep -q "Python 3 isn't installed" <<<"$out" || t "$script: missing Python not reported (rc=$rc)"
+  grep -q 'sudo apt install python3' <<<"$out" || t "$script: missing Python has no repair command"
+  [ ! -s "$tmp/python-docker.log" ] || t "$script: contacted Docker before checking Python"
+done
 
 # --- first-run setup: where the person creates the first account (stub curl and docker)
 mkbin "$tmp/bin-setup"

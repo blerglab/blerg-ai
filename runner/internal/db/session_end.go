@@ -214,10 +214,27 @@ func RecordSessionEnd(ctx context.Context, conn *pgxpool.Pool, sessionID string,
 // attribution land in one statement. The first real end is kept; a recoverable
 // lost/unreported observation cannot mask a subsequent confirmed stop or exit.
 func EndSessionStatus(ctx context.Context, conn *pgxpool.Pool, sessionID, status string, endedAt *time.Time, end SessionEnd) error {
-	return endSessionStatus(ctx, conn, sessionID, status, endedAt, end)
+	if err := endSessionStatus(ctx, conn, sessionID, status, endedAt, end); err != nil {
+		return err
+	}
+	logInsightRefresh(RefreshInsightTiming(ctx, conn, sessionID))
+	return nil
+}
+
+// EndSessionStatusIfNotTerminal preserves a concurrent terminal attribution.
+func EndSessionStatusIfNotTerminal(ctx context.Context, conn *pgxpool.Pool, sessionID, status string, endedAt *time.Time, end SessionEnd) error {
+	if err := endSessionStatusConditional(ctx, conn, sessionID, status, endedAt, end, true); err != nil {
+		return err
+	}
+	logInsightRefresh(RefreshInsightTiming(ctx, conn, sessionID))
+	return nil
 }
 
 func endSessionStatus(ctx context.Context, conn sessionWriteExecutor, sessionID, status string, endedAt *time.Time, end SessionEnd) error {
+	return endSessionStatusConditional(ctx, conn, sessionID, status, endedAt, end, false)
+}
+
+func endSessionStatusConditional(ctx context.Context, conn sessionWriteExecutor, sessionID, status string, endedAt *time.Time, end SessionEnd, onlyNonterminal bool) error {
 	reason, kind, account, err := end.columns()
 	if err != nil {
 		return err
@@ -240,12 +257,15 @@ func endSessionStatus(ctx context.Context, conn sessionWriteExecutor, sessionID,
 		       ended_by_account  = CASE WHEN `+replaceRecoverableEndSQL+` THEN $6 ELSE ended_by_account END,
 		       end_recorded_at   = CASE WHEN `+replaceRecoverableEndSQL+` THEN now() ELSE end_recorded_at END,
 		       end_reason        = CASE WHEN `+replaceRecoverableEndSQL+` THEN $4 ELSE end_reason END
-		 WHERE id = $1 AND `+runtimeWriteGuard("$7")+`
-	`, sessionID, status, endedAt, reason, kind, account, runtimeAuthorityToken(ctx))
+		 WHERE id = $1 AND `+runtimeWriteGuard("$7")+` AND (NOT $8 OR NOT COALESCE((`+terminallyEndedSQL("sessions")+`), false))
+	`, sessionID, status, endedAt, reason, kind, account, runtimeAuthorityToken(ctx), onlyNonterminal)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
+		if onlyNonterminal {
+			return nil
+		}
 		if runtimeAuthorityToken(ctx) != "" {
 			return ErrTokenInvalid
 		}

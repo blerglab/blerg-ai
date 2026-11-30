@@ -25,9 +25,9 @@ if grep -E 'localhost:808[123]' <<<"$out" | grep -qv '^#'; then echo "FAIL: a li
 
 # The build args carry the git commit the apps show beside the release version: "dev" unless
 # blerg-up.sh (or the caller) sets BLERG_COMMIT.
-[ "$(grep -c 'COMMIT: dev' <<<"$out")" -eq 3 ] || { echo "FAIL: core, board and runner do not all default COMMIT to dev"; fail=1; }
+[ "$(grep -c 'COMMIT: dev' <<<"$out")" -eq 4 ] || { echo "FAIL: core, board, runner and PKI initializer do not all default COMMIT to dev"; fail=1; }
 out_commit="$(BLERG_COMMIT=abc1234 BLERG_CORE_INTERNAL_KEY=k BLERG_CORE_LOCAL_KEY=$(openssl rand -base64 32) docker compose --env-file /dev/null config)"
-[ "$(grep -c 'COMMIT: abc1234' <<<"$out_commit")" -eq 3 ] || { echo "FAIL: BLERG_COMMIT is not passed to the core, board and runner builds"; fail=1; }
+[ "$(grep -c 'COMMIT: abc1234' <<<"$out_commit")" -eq 4 ] || { echo "FAIL: BLERG_COMMIT is not passed to the core, board, runner and PKI initializer builds"; fail=1; }
 
 # R2: ports are published on loopback unless BLERG_BIND_ADDR says otherwise.
 grep -qE 'host_ip: 127\.0\.0\.1' <<<"$out" || { echo "FAIL: ports not bound to 127.0.0.1 by default"; fail=1; }
@@ -113,12 +113,12 @@ fi
 # survives a real chmod failure under set -euo pipefail (a faked chmod that
 # always fails stands in for a read-only home / NFS / wrong-owner file,
 # which we can't reliably provoke as an unprivileged test).
-tighten_behaviour="$(
-  fakebin="$(mktemp -d)"
-  cat > "$fakebin/chmod" <<'FAKECHMOD'
+fakebin="$(mktemp -d)"
+cat > "$fakebin/chmod" <<'FAKECHMOD'
 #!/usr/bin/env bash
 exit 1
 FAKECHMOD
+tighten_behaviour="$(
   chmod +x "$fakebin/chmod"
   target="$(mktemp)"
   PATH="$fakebin:$PATH" bash -c 'set -euo pipefail; [ -f "$1" ] && chmod 600 "$1" 2>/dev/null || true; echo survived' _ "$target"
@@ -226,6 +226,31 @@ np_plain="$(env -u NO_PROXY -u no_proxy -u BLERG_DOCKER_NO_PROXY BLERG_CORE_INTE
 grep -qF -- 'NO_PROXY: blerg-core,blerg-board,blerg-runner,postgres,localhost,127.0.0.1' <<<"$np_plain" \
   || { echo "FAIL: NO_PROXY is not set on the services without a caller value"; fail=1; }
 if grep -E '(NO_PROXY|no_proxy): .*,$' <<<"$np_plain" >/dev/null; then echo "FAIL: a trailing comma in NO_PROXY when the caller has none"; fail=1; fi
+
+# GitHub #27: the stack must come back after a host reboot. Every long-running service gets
+# restart: unless-stopped; the one-shot init jobs (blerg-runner-data-init, blerg-live-data-pki)
+# must stay restart: "no" so they run exactly once per `docker compose up` and never retry.
+if command -v python3 >/dev/null 2>&1; then
+  restart_out="$(BLERG_CORE_INTERNAL_KEY=k BLERG_CORE_LOCAL_KEY=$(openssl rand -base64 32) \
+            docker compose --env-file /dev/null config --format json | python3 -c '
+import json, sys
+c = json.load(sys.stdin)
+svcs = c["services"]
+long_running = ["postgres", "blerg-core", "blerg-board", "blerg-runner"]
+one_shot = ["blerg-runner-data-init", "blerg-live-data-pki"]
+bad = []
+for svc in long_running:
+    if svcs[svc].get("restart") != "unless-stopped":
+        bad.append(svc + " must have restart: unless-stopped, got " + json.dumps(svcs[svc].get("restart")))
+for svc in one_shot:
+    if svcs[svc].get("restart", "no") != "no":
+        bad.append(svc + " is a one-shot init job and must stay restart: \x27no\x27, got " + json.dumps(svcs[svc].get("restart")))
+print("\n".join(bad))
+')"
+  [ -z "$restart_out" ] || { while IFS= read -r l; do echo "FAIL: $l"; done <<<"$restart_out"; fail=1; }
+else
+  echo "skip: python3 unavailable, restart policy checks not run"
+fi
 
 [ "$fail" -eq 0 ] && echo ok
 exit "$fail"

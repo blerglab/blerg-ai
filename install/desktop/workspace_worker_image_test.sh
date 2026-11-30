@@ -36,10 +36,16 @@ export WORKER_PROTOCOL=2
 build_sandbox_image_if_missing
 [ -s "$BUILD_LOG" ]
 : > "$BUILD_LOG"
+# The v0.5.4 protocol-3 image cannot decode the current quota request.
 export WORKER_PROTOCOL=3
 build_sandbox_image_if_missing
+[ -s "$BUILD_LOG" ] || { echo 'FAIL: v0.5.4 protocol-3 worker was reused' >&2; exit 1; }
+: > "$BUILD_LOG"
+export WORKER_PROTOCOL=4
+build_sandbox_image_if_missing
 [ ! -s "$BUILD_LOG" ]
-export WORKER_PROTOCOL=1 BUILD_FAIL=1
+grep -Fq 'LABEL org.blerg.workspace-worker-protocol="4"' "$PWD/../../runner/Dockerfile.workspace-worker" || { echo 'FAIL: built worker does not advertise protocol 4' >&2; exit 1; }
+export WORKER_PROTOCOL=3 BUILD_FAIL=1
 if build_sandbox_image_if_missing; then
   echo 'FAIL: worker build failure allowed installation' >&2
   exit 1
@@ -48,7 +54,7 @@ unset BUILD_FAIL
 # An existing sandbox image built from another commit is refreshed so its trusted helpers match.
 git -C "$REPO_ROOT" init -q && git -C "$REPO_ROOT" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m fixture
 head="$(git -C "$REPO_ROOT" rev-parse HEAD)"
-export WORKER_PROTOCOL=3 SANDBOX_COMMIT=0000000000000000000000000000000000000000
+export WORKER_PROTOCOL=4 SANDBOX_COMMIT=0000000000000000000000000000000000000000
 : > "$BUILD_LOG"
 build_sandbox_image_if_missing
 grep -Fq -- "build -f $RUNNER_DIR/sandbox/Dockerfile" "$BUILD_LOG"

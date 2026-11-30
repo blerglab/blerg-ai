@@ -52,6 +52,17 @@ func engineStatuses(ctx context.Context) []protocol.EngineStatus {
 }
 
 func claudeStatus(home string) protocol.EngineStatus {
+	if runtime.GOOS == "darwin" {
+		systemHome, _, err := systemKeychainIdentity()
+		if err != nil {
+			return claudeStatusFor(home, runtime.GOOS, func(string) error { return errKeychainUnavailable })
+		}
+		home = systemHome
+	}
+	return claudeStatusFor(home, runtime.GOOS, claudeKeychainMetadata)
+}
+
+func claudeStatusFor(home, platform string, metadata func(string) error) protocol.EngineStatus {
 	st := protocol.EngineStatus{Engine: "claude"}
 	path, err := exec.LookPath(claudeEngineSpec.Binary)
 	keyed := os.Getenv("ANTHROPIC_API_KEY") != "" || os.Getenv("CLAUDE_CODE_OAUTH_TOKEN") != ""
@@ -60,13 +71,19 @@ func claudeStatus(home string) protocol.EngineStatus {
 		st.Status, st.Detail = protocol.EngineAvailable, "api_key_only"
 	case err != nil:
 		notInstalled(&st, claudeEngineSpec.Binary, home)
-	case claudeAvailable() || keyed:
+	case keyed:
 		st.Status, st.FoundAt = protocol.EngineAvailable, tildePath(path, home)
-	case runtime.GOOS == "darwin":
-		// The login lives in the keychain, which a service cannot read: not claimed missing.
-		st.Status, st.Detail, st.FoundAt = protocol.EngineAvailable, "keychain", tildePath(path, home)
 	default:
-		st.Status, st.FoundAt = protocol.EngineNotLoggedIn, tildePath(path, home)
+		available, unverified := claudeLoginStateAt(home, platform, metadata)
+		st.FoundAt = tildePath(path, home)
+		if available {
+			st.Status = protocol.EngineAvailable
+			if unverified {
+				st.Detail = "keychain"
+			}
+		} else {
+			st.Status = protocol.EngineNotLoggedIn
+		}
 	}
 	return st
 }

@@ -36,6 +36,7 @@ type noticeFixture struct {
 func newNoticeFixture(t *testing.T) *noticeFixture {
 	t.Helper()
 	pool := connectSrvTestDB(t)
+	livePushCore(t)
 	ctx := context.Background()
 	daemonID := "00000000-0000-0000-0000-0000000000c1"
 	sid := "00000000-0000-0000-0000-0000000000c2"
@@ -47,7 +48,7 @@ func newNoticeFixture(t *testing.T) *noticeFixture {
 	}
 	t.Setenv("BLERG_RUNNER_VAPID_PUBLIC_KEY", "x")
 	t.Setenv("BLERG_RUNNER_VAPID_PRIVATE_KEY", "y")
-	if err := db.UpsertPushSubscription(ctx, pool, "http://127.0.0.1:1/never", "p", "a"); err != nil {
+	if err := db.UpsertPushSubscription(ctx, pool, "http://127.0.0.1:1/never", "p", "a", "owner", testSID); err != nil {
 		t.Fatal(err)
 	}
 	pushes := &atomic.Int32{}
@@ -177,6 +178,19 @@ func TestIdleNotice_NewTurnCancels(t *testing.T) {
 	f.expect("the task ended during a new turn", 0)
 	f.state("idle")
 	f.expect("the new turn ended with nothing running", 1)
+}
+
+func TestIdleNotice_PinnedNonIdleStatusCancels(t *testing.T) {
+	f := newNoticeFixture(t)
+	f.taskStarted("t1")
+	f.state("idle")
+	if _, held := f.hub.idleNotices.heldAt(f.sid); !held {
+		t.Fatal("expected a held idle notice")
+	}
+	publishPinnedSessionStatus(f.ctx, f.hub, f.pool, f.sid, "running", false)
+	if _, held := f.hub.idleNotices.heldAt(f.sid); held {
+		t.Fatal("pinned non-idle status left the idle notice held")
+	}
 }
 
 // A question cancels a deferred notice (its own notice covers it); so does the session's end.
@@ -447,5 +461,110 @@ func TestPostMessage_QuietForHeadlessAsk(t *testing.T) {
 	}
 	if m := post("note"); m.Quiet {
 		t.Fatal("a note is quiet")
+	}
+}
+
+func TestWorkerSessionNoticeIsQuiet(t *testing.T) {
+	hub := NewHub()
+	browser := &BrowserConn{ID: "b1", send: make(chan []byte, 4)}
+	hub.RegisterBrowser(browser)
+	row := &db.SessionRow{ID: "worker", StartedByKind: "session"}
+	sendSessionNotice(hub, nil, row, "waiting", false)
+	select {
+	case raw := <-browser.send:
+		var notice protocol.SessionNotice
+		if err := json.Unmarshal(raw, &notice); err != nil {
+			t.Fatal(err)
+		}
+		if !notice.Quiet {
+			t.Fatal("worker notice must be quiet")
+		}
+	default:
+		t.Fatal("worker notice missing")
+	}
+}
+
+func TestBoardNamedWorkerStaysQuiet(t *testing.T) {
+	parent := "parent"
+	row := &db.SessionRow{ParentSessionID: &parent, StartedByKind: "agent", StartedByName: "board", Interaction: protocol.InteractionInteractive}
+	if !workerSession(row) {
+		t.Fatal("child named board must be a worker")
+	}
+}
+
+// The rc.6 status-notice path keeps interactive Board discussions audible,
+// while unattended Board runs never call the person.
+func TestBoardDiscussionStatusNoticeAndPush(t *testing.T) {
+	for _, tc := range []struct {
+		name, interaction string
+		notices, pushes   int
+	}{
+		{"interactive", "interactive", 1, 1},
+		{"unattended", "unattended", 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newNoticeFixture(t)
+			if _, err := f.pool.Exec(f.ctx, `UPDATE sessions SET started_by_kind='agent', started_by_name='board', interaction=$2 WHERE id=$1`, f.sid, tc.interaction); err != nil {
+				t.Fatal(err)
+			}
+			f.state("idle")
+			notices := f.notices()
+			if len(notices) != tc.notices {
+				t.Fatalf("notices = %d, want %d", len(notices), tc.notices)
+			}
+			if len(notices) > 0 && notices[0].Quiet {
+				t.Error("interactive Board notice was quiet")
+			}
+			if got := int(f.pushes.Load()); got != tc.pushes {
+				t.Errorf("pushes = %d, want %d", got, tc.pushes)
+			}
+		})
+	}
+}
+
+// Board discussions are person-driven; unattended Board runs remain quiet.
+func TestBoardDiscussionQuestionNoticeAndPush(t *testing.T) {
+	for _, tc := range []struct {
+		name, interaction string
+		quiet             bool
+		pushes            int32
+	}{
+		{"interactive", "interactive", false, 1},
+		{"unattended", "unattended", true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newNoticeFixture(t)
+			if _, err := f.pool.Exec(f.ctx, `UPDATE sessions SET started_by_kind='agent', started_by_name='board', interaction=$2 WHERE id=$1`, f.sid, tc.interaction); err != nil {
+				t.Fatal(err)
+			}
+			api := NewAPI(f.hub, f.pool, "daemonTok", nil, "")
+			req := httptest.NewRequest("POST", "/api/messages", bytes.NewBufferString(`{"session_id":"`+f.sid+`","kind":"ask","body":"Choose an option"}`))
+			req.Header.Set("Authorization", "Bearer daemonTok")
+			rec := httptest.NewRecorder()
+			api.HandlePostMessages(rec, req)
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("post ask = %d: %s", rec.Code, rec.Body.String())
+			}
+			if got := f.pushes.Load(); got != tc.pushes {
+				t.Errorf("pushes = %d, want %d", got, tc.pushes)
+			}
+			found := false
+			for len(f.browser.send) > 0 {
+				raw := <-f.browser.send
+				var msg protocol.MessageCreated
+				if err := json.Unmarshal(raw, &msg); err != nil {
+					t.Fatal(err)
+				}
+				if msg.Type == "message_created" && msg.Message.Kind == "ask" {
+					found = true
+					if msg.Quiet != tc.quiet {
+						t.Errorf("quiet = %t, want %t", msg.Quiet, tc.quiet)
+					}
+				}
+			}
+			if !found {
+				t.Fatal("question broadcast missing")
+			}
+		})
 	}
 }

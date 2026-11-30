@@ -225,7 +225,7 @@ describe('UsageMeters', () => {
       render(<UsageMeters daemons={[makeDaemon({ status: 'connected', available_engines: ['claude', 'codex'], usage_limits: [{ provider: 'claude', windows: [], note: 'not_read' }, { provider: 'codex', windows: [{ id: '5h', used_percent: 3, resets_at: at(60) }] }] })]} now={NOW} />)
       const row = screen.getByTestId('usage-row-claude')
       expect(within(row).getByTestId('usage-not-read')).toHaveAccessibleName('Claude: usage limits not read on this machine')
-      expect(row.title).toMatch(/does not read its usage limits: turned off \(BLERG_RUNNER_CLAUDE_USAGE=0 for Claude\), or the engine's sign-in is not one it can read/)
+      expect(row.title).toBe("Claude: usage limits unavailable. Check the daemon log for details.")
       expect(row.title).not.toMatch(/reads them when it connects/)
       expect(within(row).queryByTestId('usage-pending')).toBeNull()
     })

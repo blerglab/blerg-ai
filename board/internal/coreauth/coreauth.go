@@ -18,16 +18,20 @@ import (
 	"errors"
 	"io"
 	"log"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/blerglab/blerg-ai/contracts/failurelog"
 	"github.com/blerglab/blerg-ai/contracts/identity"
+	"github.com/blerglab/blerg-ai/contracts/theme"
 )
 
 const (
 	jwksRefreshInterval = 5 * time.Minute
+	jwksRetryInterval   = 3 * time.Second
 	revRefreshInterval  = 60 * time.Second
 	// revStaleCeiling bounds how long a stale (unrefreshed) revocation view is
 	// tolerated before identity.Verify fails closed on sensitive capabilities
@@ -59,11 +63,12 @@ func SensitiveCaps(capability string) bool {
 // types (kept here to avoid an import cycle: auth needs this package, so this
 // package must not need auth's types).
 type Synthesized struct {
-	Sub        string
-	Kind       string // "human" | "service" | "agent" (identity.PrincipalKind values)
-	Caps       []string
-	Lineage    string
-	OnBehalfOf string
+	PersonBehind bool
+	Sub          string
+	Kind         string // "human" | "service" | "agent" (identity.PrincipalKind values)
+	Caps         []string
+	Lineage      string
+	OnBehalfOf   string
 	// Project is the token's project claim. For a core-issued AGENT token
 	// aimed at blerg-board it is a board id (see auth.corePrincipal);
 	// "" means the token is not narrowed to any board.
@@ -74,12 +79,13 @@ type Synthesized struct {
 // to build a board-local principal.
 func Synthesize(p identity.Principal) Synthesized {
 	return Synthesized{
-		Sub:        p.Sub,
-		Kind:       p.Kind,
-		Caps:       append([]string(nil), p.Caps...),
-		Lineage:    p.Lineage,
-		OnBehalfOf: p.OnBehalfOf,
-		Project:    p.Project,
+		PersonBehind: p.PersonBehind,
+		Sub:          p.Sub,
+		Kind:         p.Kind,
+		Caps:         append([]string(nil), p.Caps...),
+		Lineage:      p.Lineage,
+		OnBehalfOf:   p.OnBehalfOf,
+		Project:      p.Project,
 	}
 }
 
@@ -89,8 +95,10 @@ type Client struct {
 	baseURL    string
 	httpClient *http.Client
 
-	keysMu sync.RWMutex
-	keys   identity.KeySet
+	keysMu   sync.RWMutex
+	keys     identity.KeySet
+	jwksMu   sync.Mutex
+	jwksLast time.Time
 
 	revMu   sync.RWMutex
 	revoked identity.RevocationSet
@@ -102,7 +110,7 @@ type Client struct {
 func NewClient(coreURL string) *Client {
 	return &Client{
 		baseURL:    strings.TrimRight(coreURL, "/"),
-		httpClient: &http.Client{Timeout: 10 * time.Second},
+		httpClient: &http.Client{Timeout: 10 * time.Second, Transport: failurelog.Default.Transport("board", "core", nil)},
 		keys:       identity.KeySet{},
 		revoked:    identity.RevocationSet{},
 	}
@@ -111,9 +119,9 @@ func NewClient(coreURL string) *Client {
 // Start performs an initial fetch of both JWKS and revocations, then keeps
 // them refreshed in the background until ctx is done.
 func (c *Client) Start(ctx context.Context) {
-	c.refreshJWKS(ctx)
+	c.tryRefreshJWKS(ctx)
 	c.refreshRevocations(ctx)
-	go c.loop(ctx, jwksRefreshInterval, c.refreshJWKS)
+	go c.jwksLoop(ctx)
 	go c.loop(ctx, revRefreshInterval, c.refreshRevocations)
 }
 
@@ -130,22 +138,61 @@ func (c *Client) loop(ctx context.Context, interval time.Duration, fn func(conte
 	}
 }
 
+// All refresh paths share one rate limit, including concurrent unknown-key requests.
+func (c *Client) tryRefreshJWKS(ctx context.Context) {
+	c.jwksMu.Lock()
+	defer c.jwksMu.Unlock()
+	if time.Since(c.jwksLast) < jwksRetryInterval {
+		return
+	}
+	c.jwksLast = time.Now()
+	c.refreshJWKS(ctx)
+}
+
+func (c *Client) jwksLoop(ctx context.Context) {
+	for {
+		interval := jwksRefreshInterval
+		if len(c.KeySet()) == 0 {
+			interval = jwksRetryInterval
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+			c.tryRefreshJWKS(ctx)
+		}
+	}
+}
+
+func (c *Client) verify(raw, audience string) (identity.Principal, error) {
+	p, err := identity.Verify(raw, audience, c.KeySet(), c, SensitiveCaps)
+	if errors.Is(err, identity.ErrUnknownKid) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		c.tryRefreshJWKS(ctx)
+		return identity.Verify(raw, audience, c.KeySet(), c, SensitiveCaps)
+	}
+	return p, err
+}
+
 func (c *Client) refreshJWKS(ctx context.Context) {
 	raw, err := c.get(ctx, "/.well-known/jwks")
 	if err != nil {
-		log.Printf("coreauth: jwks refresh failed: %v", err)
+		failurelog.Default.Event("board:core-jwks-fetch", slog.LevelError, "component", "board", "upstream", "core", "stage", "JWKS fetch", "cause", failurelog.Cause(err))
 		return
 	}
 	var enc map[string]string
 	if err := json.Unmarshal(raw, &enc); err != nil {
-		log.Printf("coreauth: jwks decode failed: %v", err)
+		failurelog.Default.Event("board:core-jwks-decode", slog.LevelError, "component", "board", "upstream", "core", "stage", "JWKS decode", "cause", failurelog.Cause(err))
 		return
 	}
 	keys := make(identity.KeySet, len(enc))
 	for kid, b64 := range enc {
 		pub, err := base64.RawURLEncoding.DecodeString(b64)
 		if err != nil || len(pub) != ed25519.PublicKeySize {
-			log.Printf("coreauth: jwks: skipping malformed key %q", kid)
+			failurelog.Default.Event("board:core-jwks-key", slog.LevelError, "component", "board", "upstream", "core", "stage", "JWKS invalid key", "cause", failurelog.Cause(err))
 			continue
 		}
 		keys[kid] = ed25519.PublicKey(pub)
@@ -169,12 +216,12 @@ type revocation struct {
 func (c *Client) refreshRevocations(ctx context.Context) {
 	raw, err := c.get(ctx, "/revocations")
 	if err != nil {
-		log.Printf("coreauth: revocations refresh failed: %v", err)
+		failurelog.Default.Event("board:core-revocations-fetch", slog.LevelError, "component", "board", "upstream", "core", "stage", "revocations fetch", "cause", failurelog.Cause(err))
 		return
 	}
 	var list []revocation
 	if err := json.Unmarshal(raw, &list); err != nil {
-		log.Printf("coreauth: revocations decode failed: %v", err)
+		failurelog.Default.Event("board:core-revocations-decode", slog.LevelError, "component", "board", "upstream", "core", "stage", "revocations decode", "cause", failurelog.Cause(err))
 		return
 	}
 	m := make(identity.RevocationSet, len(list))
@@ -279,13 +326,13 @@ func (t AgentToken) Has(c string) bool {
 var ErrNotAgentToken = errors.New("coreauth: not an agent token minted by a person")
 
 // VerifyAgentToken verifies raw as a blerg-core-issued agent token for
-// audience aud: signature, expiry and revocation against the cached JWKS and
-// revocation list (no network), exactly like Verify. Used for tokens board
+// audience aud: signature, expiry and revocation against the JWKS and
+// revocation list, exactly like Verify. Unknown keys trigger a bounded refresh. Used for tokens board
 // HOLDS rather than receives — a board's automation token (aud blerg-runner),
 // the gate's account token — to learn whose they are and whether they are
 // still live.
 func (c *Client) VerifyAgentToken(raw, aud string) (AgentToken, error) {
-	p, err := identity.Verify(raw, aud, c.KeySet(), c, SensitiveCaps)
+	p, err := c.verify(raw, aud)
 	if err != nil {
 		return AgentToken{}, err
 	}
@@ -301,9 +348,17 @@ func (c *Client) VerifyAgentToken(raw, aud string) (AgentToken, error) {
 // Verify checks raw as a blerg-core-issued token for audience "blerg-board"
 // and, on success, reduces it to a Synthesized principal.
 func (c *Client) Verify(raw string) (Synthesized, error) {
-	p, err := identity.Verify(raw, "blerg-board", c.KeySet(), c, SensitiveCaps)
+	p, err := c.verify(raw, "blerg-board")
 	if err != nil {
 		return Synthesized{}, err
 	}
 	return Synthesize(p), nil
+}
+
+// ThemeProxy relays only the account appearance preference to Core.
+func (c *Client) ThemeProxy() http.HandlerFunc {
+	if c == nil {
+		return theme.Proxy("", "blerg-board")
+	}
+	return theme.Proxy(c.baseURL, "blerg-board")
 }

@@ -6,6 +6,7 @@ COPY contracts contracts
 COPY runner runner
 RUN cd runner && GOWORK=off CGO_ENABLED=0 go build -trimpath -o /workspace-worker ./cmd/workspace-worker
 FROM blerg-runner-sandbox:latest
-LABEL org.blerg.workspace-worker-protocol="3"
+# Protocol 4 accepts QuotaKey and PackStream in worker requests.
+LABEL org.blerg.workspace-worker-protocol="4"
 COPY --from=build /workspace-worker /usr/local/bin/blerg-workspace-worker
 ENTRYPOINT ["/usr/local/bin/blerg-workspace-worker"]

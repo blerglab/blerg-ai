@@ -18,6 +18,20 @@ import (
 // ignores stdin, so the package runs with the kill switch on. The steering tests build their driver with
 // newSteeringDriver, which turns the streaming engine on for that one driver.
 func TestMain(m *testing.M) {
+	if os.Getenv("BLERG_TEST_UPGRADE_CHILD") == "1" {
+		if err := pinDesktopStateDirForOS("darwin"); err != nil {
+			_ = os.WriteFile(filepath.Join(os.Getenv("HOME"), "child-result"), []byte(err.Error()), 0600)
+			os.Exit(1)
+		}
+		if got := os.Getenv(DaemonStateDirEnv); got != os.Getenv("BLERG_TEST_EXPECTED_STATE") {
+			_ = os.WriteFile(filepath.Join(os.Getenv("HOME"), "child-result"), []byte(got), 0600)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	if workspaceCopyDockerMain() {
+		os.Exit(0)
+	}
 	if workspaceRound2CrashMain(os.Args[1:]) {
 		os.Exit(0)
 	}
@@ -50,6 +64,10 @@ func TestMain(m *testing.M) {
 	// The periodic look at a sandbox container would add `docker inspect` calls to every fake
 	// docker log; the tests of that watch turn it on themselves.
 	sandboxWatchInterval = 0
+	// Spawn tests must not start the daemon-lifetime login workers: those would outlive
+	// their fixtures and read engineRegistry while later tests replace registrations.
+	// Refresh tests call the refresh functions directly and join their own goroutines.
+	sandboxLoginOnce.Do(func() {})
 	// A second "gone" look comes at once, and no fake docker log gains a `docker context show`; the
 	// real-Docker tests put the real context lookup back (realDockerContext).
 	sandboxGoneConfirm = 10 * time.Millisecond

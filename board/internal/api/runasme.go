@@ -117,7 +117,7 @@ func (a *API) runAsMe(r *http.Request, p auth.Principal, board db.Board) error {
 
 	// Trust, but verify: what core handed back must be exactly what a pasted token must be —
 	// a live run-sessions token of this person — before it is stored.
-	tok, verr := a.Auth.VerifyAgentToken(minted.Token, automationAud)
+	tok, verr := a.Auth.VerifyAgentToken(minted.Token, automationAud) //nolint:contextcheck // verification is synchronous; only an unknown signing key triggers a bounded (10 s), rate-limited key refresh that must not be canceled by one request
 	if verr != nil || !tok.Has(automationCap) || tok.AccountID != account || tok.TokenID != minted.ID {
 		a.revokeMinted(ctx, board.ID, &db.MintedAutomation{AccountID: account, TokenID: minted.ID})
 		log.Printf("run as me: board %s: core returned a token that is not this person's run-sessions token", board.ID)

@@ -117,7 +117,7 @@ func (h *Hub) CancelIdleNotice(sessionID string) {
 // sendSessionNotice tells browsers to toast the session's notice for status (waiting or idle), and
 // pushes it when nobody is active. taskRunning: an idle notice sent at the cap, while a background
 // task still runs, says so. A private session's broadcast reaches only its owner (privacy.go) and
-// it is never pushed: a subscription belongs to no account.
+// its pushes target only its owner.
 func sendSessionNotice(hub *Hub, pool *pgxpool.Pool, row *db.SessionRow, status string, taskRunning bool) {
 	var title string
 	if row.Title != nil {
@@ -133,11 +133,9 @@ func sendSessionNotice(hub *Hub, pool *pgxpool.Pool, row *db.SessionRow, status 
 	}
 	url := "/sessions/" + row.ID
 	hub.BroadcastJSON(protocol.SessionNotice{
-		Type: "session_notice", SessionID: row.ID, Status: status, Title: heading, Body: body, URL: url,
+		Type: "session_notice", SessionID: row.ID, Status: status, Title: heading, Body: body, URL: url, Quiet: workerSession(row),
 	})
-	if !hub.ActiveWithin(activityTTL) && !row.Private {
-		SendPush(pool, heading, body, url)
-	}
+	SendPushForSession(pool, row.ID, heading, body, url, hub)
 }
 
 // noticeOnTransition applies the notice rule to a session that has just entered status (the row
@@ -232,4 +230,19 @@ func RunIdleNoticeChecks(ctx context.Context, hub *Hub, pool *pgxpool.Pool, ever
 			recheckIdleNotices(ctx, hub, pool, time.Now())
 		}
 	}
+}
+
+// workerSession matches the browser's sessionRole, excluding scheduled runs.
+func workerSession(row *db.SessionRow) bool {
+	if row == nil || (row.CronID != nil && *row.CronID != "") || row.StartedByKind == "cron" {
+		return false
+	}
+	if row.ParentSessionID == nil && row.StartedByKind == "agent" && row.StartedByName == "board" && row.Interaction == protocol.InteractionInteractive {
+		return false
+	}
+	switch row.StartedByKind {
+	case "session", "agent", "runner_key":
+		return true
+	}
+	return false
 }

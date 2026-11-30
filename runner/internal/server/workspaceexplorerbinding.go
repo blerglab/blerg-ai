@@ -131,6 +131,8 @@ func withWorkspaceDesktopFence(ctx context.Context, pool *pgxpool.Pool, dc *Daem
 		return fn(fenced)
 	}
 	if dc.DesktopBinding != nil || dc.LegacyDesktop {
+		// Runtime control frames can replace the workspace binding while holding a
+		// shared desktop fence. Keep the checked binding stable through delivery.
 		return db.WithDesktopFence(ctx, pool, dc.ID, check)
 	}
 	return check(ctx)

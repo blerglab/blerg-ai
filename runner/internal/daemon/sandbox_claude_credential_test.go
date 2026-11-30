@@ -30,3 +30,19 @@ func TestSandboxClaudeCredentialReport(t *testing.T) {
 		t.Error("host ~/.claude login: report false")
 	}
 }
+
+func TestSandboxClaudeCredentialRejectsKeychainOnly(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	for _, keychainErr := range []error{nil, errKeychainUnavailable} {
+		if !claudeAvailableAt(home, "darwin", func(string) error { return keychainErr }) {
+			t.Fatal("fixture must simulate an available or unverified Keychain login")
+		}
+		_, ok := sandboxClaudeCredentialEnvFor("", home)
+		if ok {
+			t.Fatal("Keychain-only login cannot authenticate a sandbox")
+		}
+	}
+}

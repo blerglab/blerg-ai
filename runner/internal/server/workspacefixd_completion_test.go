@@ -4,8 +4,11 @@ import (
 	"context"
 	"github.com/blerglab/blerg-ai/runner/internal/db"
 	"github.com/blerglab/blerg-ai/runner/internal/protocol"
+	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestP6FinalReceiptCompletesTerminalEffects(t *testing.T) {
@@ -80,6 +83,58 @@ func TestP6FinalReceiptCompletesTerminalEffects(t *testing.T) {
 	}
 	if row.EndedAt == nil || row.Status != "stopped" {
 		t.Fatal("receipt preceded terminal commit")
+	}
+
+	// Model a later restart observation after an older daemon delivered the workspace.
+	if _, err := f.pool.Exec(t.Context(), `UPDATE sessions SET status='waiting', ended_at=NULL, end_reason=NULL, paused_reason='restart' WHERE id=$1`, f.sess); err != nil {
+		t.Fatal(err)
+	}
+	handleSessionPaused(t.Context(), f.api.hub, f.pool, dc, protocol.SessionPaused{SessionID: f.sess, Reason: protocol.PausedByRestart})
+	resumed, err := db.GetSession(t.Context(), f.pool, f.sess)
+	if err != nil || !db.TerminallyEnded(resumed) {
+		t.Fatalf("restart left delivered workspace nonterminal: %+v, %v", resumed, err)
+	}
+	if _, err := f.pool.Exec(t.Context(), `UPDATE sessions SET status='waiting', ended_at=NULL, end_reason=NULL, paused_reason='restart' WHERE id=$1`, f.sess); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodDelete, "/api/sessions/"+f.sess, nil)
+	req.SetPathValue("id", f.sess)
+	req.Header.Set("Authorization", "Bearer "+f.token(topicOwner, "human", "session.start"))
+	rec := httptest.NewRecorder()
+	f.api.HandleDeleteSession(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("delete delivered workspace: %d %s", rec.Code, rec.Body.String())
+	}
+	ended, err := db.GetSession(t.Context(), f.pool, f.sess)
+	if err != nil || !db.TerminallyEnded(ended) || ended.EndReason == nil {
+		t.Fatalf("delivered workspace did not end with a reason: %+v, %v", ended, err)
+	}
+
+	firstReason, firstEndedAt := *ended.EndReason, *ended.EndedAt
+	repeat := httptest.NewRecorder()
+	f.api.HandleDeleteSession(repeat, req)
+	again, err := db.GetSession(t.Context(), f.pool, f.sess)
+	if err != nil || repeat.Code != http.StatusNoContent || again.EndReason == nil || *again.EndReason != firstReason || !again.EndedAt.Equal(firstEndedAt) {
+		t.Fatalf("repeated End changed attribution: status=%d row=%+v err=%v", repeat.Code, again, err)
+	}
+	// A stale pause read must not overwrite a concurrent End.
+	if _, err := f.pool.Exec(t.Context(), `UPDATE sessions SET status='waiting', ended_at=NULL, end_reason=NULL WHERE id=$1`, f.sess); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := db.GetSession(t.Context(), f.pool, f.sess)
+	if err != nil || db.TerminallyEnded(stale) {
+		t.Fatal("expected nonterminal observation")
+	}
+	now := time.Now()
+	if err := db.EndSessionStatus(t.Context(), f.pool, f.sess, "ended", &now, db.SessionEnd{Reason: db.EndReasonStoppedByUser}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EndSessionStatusIfNotTerminal(t.Context(), f.pool, f.sess, "stopped", &now, db.SessionEnd{Reason: db.EndReasonProcessExited}); err != nil {
+		t.Fatal(err)
+	}
+	again, err = db.GetSession(t.Context(), f.pool, f.sess)
+	if err != nil || again.EndReason == nil || *again.EndReason != db.EndReasonStoppedByUser || again.Status != "ended" {
+		t.Fatalf("stale pause overwrote End: %+v %v", again, err)
 	}
 
 	// A received receipt is complete even if raw session_ended never arrives.

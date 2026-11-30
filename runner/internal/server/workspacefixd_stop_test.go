@@ -1,10 +1,18 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"github.com/blerglab/blerg-ai/contracts/failurelog"
 	"github.com/blerglab/blerg-ai/runner/internal/db"
 	"github.com/blerglab/blerg-ai/runner/internal/protocol"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestP6DesktopStopKeepsOnlyCleanupAuthority(t *testing.T) {
@@ -14,12 +22,14 @@ func TestP6DesktopStopKeepsOnlyCleanupAuthority(t *testing.T) {
 			if preparing {
 				name = runtime + "-preparing"
 			}
-			t.Run(name, func(t *testing.T) { testDesktopCleanupAuthority(t, runtime, preparing) })
+			t.Run(name, func(t *testing.T) { testDesktopCleanupAuthority(t, runtime, preparing, false) })
 		}
 	}
+	t.Run("preparing-lost-bind-reply", func(t *testing.T) { testDesktopCleanupAuthority(t, "sandbox", true, true) })
 }
-func testDesktopCleanupAuthority(t *testing.T, runtime string, preparing bool) {
+func testDesktopCleanupAuthority(t *testing.T, runtime string, preparing, lostBind bool) {
 	f := newTopicFx(t)
+	f.api.SetRunnerKey(runnerTestKey)
 	dc := workspaceOwnedDesktop(t, f.api.hub, f.pool, topicOwner, "review-stop-desktop")
 	if _, err := f.pool.Exec(t.Context(), `UPDATE sessions SET daemon_id=$2,runtime='docker' WHERE id=$1`, f.sess, dc.ID); err != nil {
 		t.Fatal(err)
@@ -59,6 +69,24 @@ func testDesktopCleanupAuthority(t *testing.T, runtime string, preparing bool) {
 	if !preparing && !call(current).OK {
 		t.Fatal("positive Current failed")
 	}
+	if runtime == "host" && !preparing {
+		// An undelivered cleanup remains retained when its daemon queue is full.
+		for len(dc.send) < cap(dc.send) {
+			dc.send <- []byte("fixture")
+		}
+		var logs bytes.Buffer
+		req := httptest.NewRequest(http.MethodDelete, "/api/sessions/"+f.sess, nil)
+		req.SetPathValue("id", f.sess)
+		req.Header.Set("Authorization", "Bearer "+f.token(topicOwner, "human", "session.start"))
+		rec := httptest.NewRecorder()
+		failurelog.New(slog.New(slog.NewJSONHandler(&logs, nil))).HTTP("runner", http.HandlerFunc(f.api.HandleDeleteSession)).ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "all work are retained") || !strings.Contains(logs.String(), `"cause":`) {
+			t.Fatalf("incomplete cleanup: status=%d body=%s log=%s", rec.Code, rec.Body.String(), logs.String())
+		}
+		for len(dc.send) > 0 {
+			<-dc.send
+		}
+	}
 	if err := f.api.stopSession(t.Context(), f.sess, db.SessionEnd{Reason: db.EndReasonStoppedByAgent, ByKind: db.EndedByRunnerKey}); err != nil {
 		t.Fatal(err)
 	}
@@ -66,16 +94,100 @@ func testDesktopCleanupAuthority(t *testing.T, runtime string, preparing bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	result, err := f.api.buildSessionResult(t.Context(), f.sess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Lifecycle != "ending" || result.Terminal {
+		t.Fatalf("pending workspace cleanup reports lifecycle %q terminal=%v", result.Lifecycle, result.Terminal)
+	}
+	var strictStop <-chan error
 	after := call(current)
 	if row.EndedAt == nil || after.OK {
 		t.Fatal("stop did not immediately revoke ordinary admission")
 	}
-	if preparing {
-		// Lost bind reply / interrupted preparation can only bind for cleanup.
-		cleanupLaunch := call(protocol.LocalWorkspaceControl{Operation: "cleanup_launch", Token: "preparation-cleanup", Manifest: &m})
-		if cleanupLaunch.OK {
-			t.Fatal("cleanup replaced an active preparation token")
+	if lostBind {
+		conflict := call(protocol.LocalWorkspaceControl{Operation: "cleanup_launch", Token: newUUID(), Manifest: &m})
+		if conflict.OK || conflict.Cause != protocol.WorkspaceControlLaunchConflict {
+			t.Fatalf("active preparation did not refuse cleanup launch: %+v", conflict)
 		}
+		if !call(protocol.LocalWorkspaceControl{Operation: "cleanup_bind", Launch: launch.Launch, Binding: binding}).OK {
+			t.Fatal("cleanup bind of original preparation refused")
+		}
+		if call(current).OK {
+			t.Fatal("cleanup bind reopened ordinary authority")
+		}
+		return
+	}
+	if preparing {
+		// Abort fences preparation before physical Docker removal and before a
+		// replacement cleanup launch exists. It must not look complete.
+		if !call(protocol.LocalWorkspaceControl{Operation: "abort", Token: token, Manifest: &m}).OK {
+			t.Fatal("abort refused")
+		}
+		// A connected daemon must receive a retry even after its launch is fenced.
+		for len(dc.send) > 0 {
+			<-dc.send
+		}
+		f.api.reconcileLocalWorkspaceFinals(t.Context())
+		select {
+		case raw := <-dc.send:
+			var kill protocol.KillSession
+			if err := json.Unmarshal(raw, &kill); err != nil || kill.Type != "kill_session" || kill.SessionID != f.sess {
+				t.Fatalf("wrong retry: %s", raw)
+			}
+		default:
+			t.Fatal("aborted cleanup was not retried")
+		}
+		pending, err := f.api.buildSessionResult(t.Context(), f.sess)
+		if err != nil || pending.Lifecycle != "ending" {
+			t.Fatalf("aborted preparation lifecycle=%q err=%v", pending.Lifecycle, err)
+		}
+		// Exercise the shipped HTTP stop/status boundary in the fenced gap.
+		stopRequest := httptest.NewRequest(http.MethodPost, "/api/runner/sessions/"+f.sess+"/stop", nil)
+		stopRequest.SetPathValue("id", f.sess)
+		stopRequest.Header.Set("Authorization", "Bearer "+f.token(topicOwner, "human", "session.start"))
+		stopResponse := httptest.NewRecorder()
+		f.api.HandleRunnerStop(stopResponse, stopRequest)
+		var stop map[string]string
+		if err := json.Unmarshal(stopResponse.Body.Bytes(), &stop); err != nil || stopResponse.Code != http.StatusOK || stop["status"] != "stopping" {
+			t.Fatalf("repeat stop: status=%d body=%s err=%v", stopResponse.Code, stopResponse.Body.String(), err)
+		}
+		statusRequest := httptest.NewRequest(http.MethodGet, "/api/runner/sessions/"+f.sess, nil)
+		statusRequest.SetPathValue("id", f.sess)
+		statusRequest.Header.Set("Authorization", "Bearer "+f.token(topicOwner, "human", "session.start"))
+		statusResponse := httptest.NewRecorder()
+		f.api.HandleRunnerStatus(statusResponse, statusRequest)
+		var status map[string]any
+		if err := json.Unmarshal(statusResponse.Body.Bytes(), &status); err != nil || statusResponse.Code != http.StatusOK || status["lifecycle"] != "ending" {
+			t.Fatalf("gap status: status=%d body=%s err=%v", statusResponse.Code, statusResponse.Body.String(), err)
+		}
+		for len(dc.send) > 0 {
+			<-dc.send
+		}
+		strictDone := make(chan error, 1)
+		strictStop = strictDone
+		go func() {
+			strictDone <- f.api.stopSessionWithDelivery(t.Context(), f.sess, db.SessionEnd{Reason: db.EndReasonStoppedByAgent, ByKind: db.EndedByRunnerKey}, true)
+		}()
+		select {
+		case <-dc.send:
+		case <-time.After(5 * time.Second):
+			t.Fatal("strict stop did not request cleanup")
+		}
+		select {
+		case err := <-strictDone:
+			t.Fatalf("strict stop returned before cleanup: %v", err)
+		default:
+		}
+		// Recovery allocates a fresh cleanup-only incarnation after the abort.
+		cleanupLaunch := call(protocol.LocalWorkspaceControl{Operation: "cleanup_launch", Token: newUUID(), Manifest: &m})
+		if !cleanupLaunch.OK {
+			t.Fatal("cleanup launch refused")
+		}
+		binding.Generation = cleanupLaunch.Launch.RuntimeGeneration
+		launch = cleanupLaunch
+		current = protocol.LocalWorkspaceControl{Operation: "current", Launch: launch.Launch, Binding: binding}
 		if !call(protocol.LocalWorkspaceControl{Operation: "cleanup_bind", Launch: launch.Launch, Binding: binding}).OK {
 			t.Fatal("PREPARED_CLEANUP: unable to bind exact preparation after stop")
 		}
@@ -107,6 +219,34 @@ func testDesktopCleanupAuthority(t *testing.T, runtime string, preparing bool) {
 	}
 	if call(cleanup).OK {
 		t.Fatal("cleanup rewrote an immutable completion")
+	}
+	if strictStop != nil {
+		select {
+		case err := <-strictStop:
+			if err != nil {
+				t.Fatalf("strict stop after final: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("strict stop did not observe final receipt")
+		}
+	}
+	// A retired preparation's stop remains in history after the replacement
+	// cleanup launch commits its final receipt.
+	if _, err := f.pool.Exec(t.Context(), `INSERT INTO local_workspace_authority(session_id,token,launch_generation,runtime_generation,connection_generation,aborted,stop_requested) VALUES($1,'old-token',$2,1,'old-connection',true,true)`, f.sess, m.LaunchGeneration); err != nil {
+		t.Fatal(err)
+	}
+	for len(dc.send) > 0 {
+		<-dc.send
+	}
+	f.api.reconcileLocalWorkspaceFinals(t.Context())
+	select {
+	case <-dc.send:
+		t.Fatal("final cleanup was retried")
+	default:
+	}
+	result, err = f.api.buildSessionResult(t.Context(), f.sess)
+	if err != nil || result.Lifecycle != "ended" || !result.Terminal {
+		t.Fatalf("final cleanup lifecycle=%q terminal=%v err=%v", result.Lifecycle, result.Terminal, err)
 	}
 
 }

@@ -5,6 +5,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/blerglab/blerg-ai/runner/internal/hostgit"
 	"github.com/blerglab/blerg-ai/runner/internal/protocol"
@@ -274,6 +275,14 @@ func TestWorkspaceStatusCancellationJoinsBlockedGit(t *testing.T) {
 	e.pinMembers()
 	bin := t.TempDir()
 	marker := filepath.Join(t.TempDir(), "started")
+	if err := unix.Mkfifo(marker, 0600); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := unix.Open(marker, unix.O_RDWR|unix.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
 	script := "#!/bin/sh\nprintf '%s' \"$$\" > '" + marker + "'\nexec /bin/sleep 30\n"
 	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
@@ -292,27 +301,29 @@ func TestWorkspaceStatusCancellationJoinsBlockedGit(t *testing.T) {
 		t.Fatal(err)
 	}
 	router.Handle(t.Context(), &agentTestSender{}, raw)
-	deadline := time.After(3 * time.Second)
-	var pid int
-	for {
-		data, err := os.ReadFile(marker)
-		if err == nil {
-			pid, _ = strconv.Atoi(string(data))
-			break
-		}
-		select {
-		case <-deadline:
-			t.Fatal("Git did not start")
-		default:
-			time.Sleep(time.Millisecond)
-		}
+	// The FIFO publishes the entire PID in one write; file creation alone can
+	// be observed before the shell has written any bytes.
+	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	if n, err := unix.Poll(poll, 3000); err != nil || n != 1 {
+		t.Fatalf("Git did not publish its PID: poll=%d err=%v", n, err)
 	}
-	start := time.Now()
-	router.Unbind("session")
-	if time.Since(start) > time.Second {
+	data := make([]byte, 32)
+	n, err := unix.Read(fd, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(string(data[:n]))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid Git PID %q: %v", data[:n], err)
+	}
+	joined := make(chan struct{})
+	go func() { router.Unbind("session"); close(joined) }()
+	select {
+	case <-joined:
+	case <-time.After(3 * time.Second):
 		t.Fatal("blocked Git not canceled and joined")
 	}
-	if pid <= 0 || unix.Kill(pid, 0) != unix.ESRCH {
+	if unix.Kill(pid, 0) != unix.ESRCH {
 		t.Fatal("Git process outlived reader join")
 	}
 }
@@ -373,5 +384,35 @@ func TestWorkspaceExplorerProtectedRootAlias(t *testing.T) {
 	if e, err := newLocalExplorer(folder, info, protocol.WorkspaceManifest{Runtime: "host", LaunchGeneration: "launch"}, 1, func() bool { return true }); err == nil {
 		_ = e.Close()
 		t.Fatal("ancestor alias exposed protected root")
+	}
+}
+
+func TestWorkspaceDescriptorWalkMetadataChange(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, ".git", "objects"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	f, err := workspaceWalkOpen(root, ".git/objects", func(i int) {
+		if i == 1 {
+			done := make(chan error, 1)
+			go func() {
+				stamp := time.Unix(1000000000, 0)
+				done <- os.Chtimes(filepath.Join(dir, ".git"), stamp, stamp)
+			}()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	if f != nil {
+		_ = f.Close()
+	}
+	if !errors.Is(err, errWorkspaceMetadataChanged) {
+		t.Fatalf("expected metadata change, got %v", err)
 	}
 }

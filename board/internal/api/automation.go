@@ -136,7 +136,7 @@ func (a *API) startAuthority(ctx context.Context, boardID string) (db.BoardAutom
 	// better message than the runner's bare 401. A stale revocation list is
 	// core's problem, not the token's — let the runner decide that one.
 	if a.Auth != nil && a.Auth.Core() != nil {
-		if _, verr := a.Auth.VerifyAgentToken(ba.Token, automationAud); verr != nil && !errors.Is(verr, identity.ErrFailClosed) {
+		if _, verr := a.Auth.VerifyAgentToken(ba.Token, automationAud); verr != nil && !errors.Is(verr, identity.ErrFailClosed) { //nolint:contextcheck // verification is synchronous; only an unknown signing key triggers a bounded (10 s), rate-limited key refresh that must not be canceled by one request
 			return db.BoardAutomation{}, &automationError{"this board's automation token can no longer start sessions (" +
 				tokenProblem(verr) + "): " + automationHowTo}
 		}
@@ -214,13 +214,18 @@ func (a *API) startOnRunnerConfigured(ctx context.Context, boardID string, req r
 		if err != nil {
 			return "", runner.StartRequest{}, err
 		}
-		if err := a.clusterReposProblem(ctx, board, []string{req.Repo}); err != nil {
+		if err := a.clusterReposProblem(ctx, board, startRepositoryNames(req)); err != nil {
 			return "", runner.StartRequest{}, err
 		}
 	}
 	token, engine := authority.Token, authority.Engine
 
 	req.Runtime, req.DaemonID = target.Runtime, target.DaemonID
+	if target.Runtime == "cluster" {
+		req.RuntimeTargetID = "cluster"
+	} else if target.Runtime != "" {
+		req.RuntimeTargetID = ""
+	}
 	req.Token, req.Engine = token, engine
 	model := modelForEngine(engine, req.Model)
 	if model != req.Model {
@@ -322,4 +327,15 @@ func (a *API) verifyAutomationToken(w http.ResponseWriter, p auth.Principal, raw
 	}
 	exp := tok.ExpiresAt
 	return &db.AutomationTokenUpdate{Token: raw, ExpiresAt: &exp, AccountID: tok.AccountID}, true
+}
+
+func startRepositoryNames(req runner.StartRequest) []string {
+	if len(req.Repositories) == 0 {
+		return []string{req.Repo}
+	}
+	repos := make([]string, len(req.Repositories))
+	for i, repo := range req.Repositories {
+		repos[i] = repo.Repo
+	}
+	return repos
 }

@@ -145,7 +145,7 @@ func (a *API) authBrowserOrBoard(w http.ResponseWriter, r *http.Request, boardID
 		return boardActor{Daemon: true}, true
 	}
 	if a.coreAuth != nil {
-		if p, err := identity.Verify(raw, coreAuthAudience, a.coreAuth.KeySet(), a.coreAuth, coreAuthSensitiveCaps); err == nil {
+		if p, err := a.coreAuth.Verify(raw, coreAuthAudience, coreAuthSensitiveCaps); err == nil {
 			if !p.Has(coreCap) {
 				writeError(w, http.StatusForbidden, "missing capability: "+coreCap)
 				return boardActor{}, false
@@ -198,7 +198,7 @@ func (a *API) authDaemonOrCoreCap(w http.ResponseWriter, r *http.Request, coreCa
 		return boardActor{Daemon: true}, true
 	}
 	if a.coreAuth != nil {
-		if p, err := identity.Verify(raw, coreAuthAudience, a.coreAuth.KeySet(), a.coreAuth, coreAuthSensitiveCaps); err == nil {
+		if p, err := a.coreAuth.Verify(raw, coreAuthAudience, coreAuthSensitiveCaps); err == nil {
 			if !p.Has(coreCap) {
 				writeError(w, http.StatusForbidden, "missing capability: "+coreCap)
 				return boardActor{}, false

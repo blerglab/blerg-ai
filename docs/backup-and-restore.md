@@ -5,11 +5,8 @@ installs and they keep state in different places: the [desktop install](#desktop
 (Docker Compose plus a daemon on your machine) and the
 [Kubernetes install](#kubernetes-install).
 
-> **Status of this page.** The commands were checked by reading them against
-> `install/desktop/docker-compose.yml`, `install/desktop/blerg-up.sh` and the manifests in
-> `install/k8s/`. The restore drill below **has not been executed**: it was written without
-> access to Docker or a cluster. Run the drill once, on a scratch machine, before you rely on
-> this page.
+> The restore drill was executed on November 30, 2026, on macOS, Linux desktop, and
+> Kubernetes, upgrading from v0.5.4 to v0.6.0-rc.7.
 
 ## What matters, in one paragraph
 
@@ -47,6 +44,7 @@ whim ([`core/docs/CONFIG.md`](../core/docs/CONFIG.md)).
 | Databases `blerg_core`, `blerg_board`, `blerg_runner` in one Postgres 16 (user `blerg`) | Docker volume behind the `postgres` service (`blerg-desktop-postgres` in `install/desktop/docker-compose.yml`) | **Yes**, with `pg_dump` |
 | `install/desktop/.env`: `BLERG_CORE_LOCAL_KEY`, the service keys, the daemon token, ports, and your Claude OAuth token if you gave one | `install/desktop/.env` (mode 0600) | **Yes.** It is the only copy of the key |
 | Daemon settings, such as the repos folder you chose | `~/.blerg-runner-daemon/settings.json` (or `$BLERG_RUNNER_DAEMON_STATE_DIR/settings.json`) | Yes, it is tiny. Without it the daemon falls back to `BLERG_RUNNER_REPOS_ROOT` from `.env` |
+| Desktop credential | `~/.blerg-runner-daemon/desktop-credential.json` (or `$BLERG_RUNNER_DAEMON_STATE_DIR/desktop-credential.json`) | Yes, if present; it contains a personal credential |
 | The daemon's plugin workshop (always-on plugins installed for sessions) | `~/.blerg-runner-daemon/plugins/` | No. It is a cache the daemon rebuilds from the marketplaces on the next launch |
 | Session recovery records (they carry session tokens) | `<repos root>/.blerg-runner/sessions/` | Optional. Only useful together with a database restored from the same moment |
 | Runner data: uploaded agent-config bundles, published mockups, files agents published (`artifacts/`) | Docker volume `blerg-desktop-runner-data`, mounted at `/data` in the runner | Back it up to keep published and uploaded files: they cannot be regenerated, and without the volume the Files panel still lists them but they cannot be downloaded |
@@ -63,30 +61,40 @@ with the Compose project name (`desktop`, from the directory), so the full name 
 Run from `install/desktop`. Stopping the three services first makes the three dumps describe the
 same moment; skip that line for a quick backup of a running stack.
 
-```sh
+```bash
+(
+set -euo pipefail
 umask 077
-dir="$HOME/blerg-backup-$(date +%F)"; mkdir -p "$dir"
+dir="$HOME/blerg-backup-$(date +%F)"; mkdir -p "$dir"; chmod 700 "$dir"
 
 docker compose stop blerg-core blerg-board blerg-runner     # optional, for a consistent set
 for db in blerg_core blerg_board blerg_runner; do
   docker compose exec -T postgres pg_dump -U blerg -d "$db" > "$dir/$db.sql"
+  tail -n 10 "$dir/$db.sql" | grep -Fq -- "-- PostgreSQL database dump complete"
 done
 docker compose start blerg-core blerg-board blerg-runner
 
 cp .env "$dir/env"
-cp "$HOME/.blerg-runner-daemon/settings.json" "$dir/daemon-settings.json" 2>/dev/null || true
+state="${BLERG_RUNNER_DAEMON_STATE_DIR:-$HOME/.blerg-runner-daemon}"
+if [ -f "$state/settings.json" ]; then cp "$state/settings.json" "$dir/daemon-settings.json"; fi
+if [ -f "$state/desktop-credential.json" ]; then cp "$state/desktop-credential.json" "$dir/desktop-credential.json"; fi
 
 # Optional: the runner's data volume (find the exact name with `docker volume ls`).
-docker run --rm -v desktop_blerg-desktop-runner-data:/data -v "$dir":/backup \
-  debian:bookworm-slim tar czf /backup/runner-data.tgz -C /data .
+archive="$(mktemp "$dir/.runner-data.XXXXXX")"
+docker run --rm -v desktop_blerg-desktop-runner-data:/data:ro \
+  debian:bookworm-slim tar czf - -C /data . > "$archive"
+mv -f "$archive" "$dir/runner-data.tgz"
 
 ls -l "$dir"
+)
 ```
 
 `-T` matters: without it Compose allocates a terminal and the dump can pick up carriage
 returns. **Checkpoint:** `blerg_core.sql`, `blerg_board.sql` and `blerg_runner.sql` are all
-larger than a few kilobytes and `env` is present. To be sure a dump is complete, its last lines
-read `-- PostgreSQL database dump complete`: `tail -n 2 "$dir/blerg_core.sql"`.
+larger than a few kilobytes and `env` is present. Each dump is checked for the
+`-- PostgreSQL database dump complete` marker near its end; any failed dump or missing marker
+ends the backup with a nonzero status. If a dump fails after the services were stopped, restart
+them with `docker compose start blerg-core blerg-board blerg-runner`.
 
 The daemon token lives in `.env` and is baked into the installed daemon service, so restoring
 the same `.env` keeps that service valid.
@@ -101,8 +109,10 @@ load the databases while no service is connected, then start everything. Run fro
 
    ```sh
    cp "$dir/env" .env && chmod 600 .env
-   mkdir -p ~/.blerg-runner-daemon && chmod 700 ~/.blerg-runner-daemon
-   cp "$dir/daemon-settings.json" ~/.blerg-runner-daemon/settings.json && chmod 600 ~/.blerg-runner-daemon/settings.json
+   state="${BLERG_RUNNER_DAEMON_STATE_DIR:-$HOME/.blerg-runner-daemon}"
+   mkdir -p "$state" && chmod 700 "$state"
+   if [ -f "$dir/daemon-settings.json" ]; then cp "$dir/daemon-settings.json" "$state/settings.json" && chmod 600 "$state/settings.json"; fi
+   if [ -f "$dir/desktop-credential.json" ]; then cp "$dir/desktop-credential.json" "$state/desktop-credential.json" && chmod 600 "$state/desktop-credential.json"; fi
    ```
 
 2. Start only Postgres. On a new volume its init script creates the three empty databases; on a
@@ -182,11 +192,14 @@ in `install/k8s/postgres-statefulset.yaml`.
 
 Run from the repository root.
 
-```sh
+```bash
+(
+set -euo pipefail
 umask 077
-dir="$HOME/blerg-backup-$(date +%F)"; mkdir -p "$dir"
+dir="$HOME/blerg-backup-$(date +%F)"; mkdir -p "$dir"; chmod 700 "$dir"
 for db in blerg_core blerg_board blerg_runner; do
   kubectl -n blerg exec postgres-0 -- pg_dump -U blerg -d "$db" > "$dir/$db.sql"
+  tail -n 10 "$dir/$db.sql" | grep -Fq -- "-- PostgreSQL database dump complete"
 done
 kubectl -n blerg get secret blerg-secrets -o json \
   | jq 'del(.metadata.resourceVersion, .metadata.uid, .metadata.creationTimestamp, .metadata.managedFields, .metadata.annotations)' \
@@ -199,6 +212,7 @@ kubectl -n blerg-runner-sessions get secret blerg-runner-agent -o json \
 
 if [ -f install/k8s/.env ]; then cp install/k8s/.env "$dir/k8s-env"; fi
 ls -l "$dir"
+)
 ```
 
 **Checkpoint:** every file is non-empty and `-rw-------`. `blerg-secrets.json` holds every
@@ -253,6 +267,3 @@ date you last did it.
 6. Open **Runner**: past sessions are listed, and a new **Launch** starts and reaches idle.
    On the desktop the daemon shows as connected.
 7. Write down what you had to fix, and update this page.
-
-**This drill was not executed while writing this page.** Until someone has run it, treat the
-procedure as reviewed, not proven.

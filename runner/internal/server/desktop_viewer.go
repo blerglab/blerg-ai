@@ -25,7 +25,7 @@ func (a *API) boardDesktopViewer(r *http.Request) string {
 	if raw == "" || a.coreAuth == nil {
 		return ""
 	}
-	p, err := identity.Verify(raw, "blerg-board", a.coreAuth.KeySet(), a.coreAuth, coreAuthSensitiveCaps)
+	p, err := a.coreAuth.Verify(raw, "blerg-board", coreAuthSensitiveCaps)
 	if err != nil || p.Kind != string(identity.Human) || p.Sid == "" || p.OnBehalfOf != "" || !p.Has(coreAuthBrowserCap) {
 		return ""
 	}

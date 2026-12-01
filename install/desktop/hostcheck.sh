@@ -4,6 +4,21 @@
 # function reads its inputs from $HOME / the environment so it can be tested
 # against a scratch HOME (see hostcheck_test.sh).
 
+# Personal desktop enrollment uses Python's standard-library HTTP client.
+# Check before builds or service changes, including on an existing install.
+require_desktop_python() {
+  command -v python3 >/dev/null 2>&1 && return 0
+  blerg_box "can't continue" <<'EOF2'
+Python 3 isn't installed (or not on PATH). Desktop enrollment needs it.
+
+Install it, then run the installer again:
+  Debian/Ubuntu:  sudo apt install python3
+  Fedora/RHEL:    sudo dnf install python3
+  macOS:          brew install python
+EOF2
+  return 1
+}
+
 # is_wsl: true inside Windows Subsystem for Linux (WSL1 or WSL2).
 is_wsl() {
   [ -n "${WSL_DISTRO_NAME:-}" ] && return 0
@@ -43,22 +58,46 @@ EOF2
 # Mirrors runner/internal/daemon/engines.go claudeAvailable (a non-empty
 # accessToken in ~/.claude/.credentials.json), and additionally counts a
 # CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_API_KEY that the shell or .env provides,
-# since the service is started with those. macOS keeps the login in the
-# keychain where a script cannot see it, so a `claude` on PATH there with no
-# credentials file is "unverified", never "missing".
+# since the service is started with those. On macOS, Keychain item metadata
+# can establish a login without reading its password;
+# an inaccessible Keychain remains "unverified".
 claude_login_state() {
-  local cred="$HOME/.claude/.credentials.json" envf="${1:-}"
-  command -v claude >/dev/null 2>&1 || { echo missing; return 0; }
-  if [ -s "$cred" ] && grep -q '"accessToken"[[:space:]]*:[[:space:]]*"[^"]' "$cred" 2>/dev/null; then
-    echo ready; return 0
+  local cred="$HOME/.claude/.credentials.json" envf="${1:-}" keychain_missing=0
+  if [ "$(uname -s)" = "Darwin" ]; then
+    case "${CLAUDE_CONFIG_DIR:-}" in /*) cred="$CLAUDE_CONFIG_DIR/.credentials.json" ;; esac
   fi
+  command -v claude >/dev/null 2>&1 || { echo missing; return 0; }
   if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || [ -n "${ANTHROPIC_API_KEY:-}" ]; then
     echo ready; return 0
   fi
   if [ -n "$envf" ] && [ -f "$envf" ] && grep -qE '^(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY)=.+' "$envf" 2>/dev/null; then
     echo ready; return 0
   fi
-  if [ "$(uname -s)" = "Darwin" ]; then echo unverified; else echo missing; fi
+  if [ "$(uname -s)" = "Darwin" ] && { [ -z "${CLAUDE_CONFIG_DIR:-}" ] || [ "$CLAUDE_CONFIG_DIR" = "$HOME/.claude" ]; }; then
+    if command -v security >/dev/null 2>&1 && python3 -I - "$HOME" "${USER:-}" <<'PYKEYCHAIN'
+import os, signal, subprocess, sys
+home, account = sys.argv[1:]
+if not account: sys.exit(1)
+try:
+    p = subprocess.Popen(["security", "find-generic-password", "-s", "Claude Code-credentials", "-a", account, os.path.join(home, "Library/Keychains/login.keychain-db")], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, env={"HOME": home, "USER": account, "PATH": os.environ.get("PATH", "/usr/bin:/bin")})
+    try: rc = p.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
+        sys.exit(1)
+    sys.exit(0 if rc == 0 else 44 if rc == 44 else 1)
+except OSError: sys.exit(1)
+PYKEYCHAIN
+    then echo ready; return 0; else
+      local keychain_rc=$?
+      if [ "$keychain_rc" != 44 ]; then echo unverified; return 0; fi
+      keychain_missing=1
+    fi
+  fi
+  if [ -s "$cred" ] && grep -q '"accessToken"[[:space:]]*:[[:space:]]*"[^"]' "$cred" 2>/dev/null; then
+    echo ready; return 0
+  fi
+  if [ "$(uname -s)" = "Darwin" ] && [ "$keychain_missing" != 1 ]; then echo unverified; else echo missing; fi
 }
 
 # detect_ready_engines [ENV_FILE] sets ENGINES_READY (space separated ids,

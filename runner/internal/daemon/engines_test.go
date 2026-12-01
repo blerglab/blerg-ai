@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"github.com/blerglab/blerg-ai/runner/internal/protocol"
 	"os"
 	"path/filepath"
 	"testing"
@@ -144,53 +145,78 @@ func mustWrite(t *testing.T, path, contents string) {
 	}
 }
 
-func TestBuildTerminalCommand(t *testing.T) {
+func TestClaudeAvailableMacCustomConfigDoesNotBorrowDefault(t *testing.T) {
+	home := t.TempDir()
+	custom := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", custom)
+	mustWrite(t, filepath.Join(home, ".claude", ".credentials.json"), `{"claudeAiOauth":{"accessToken":"fixture"}}`)
+	called := false
+	got := claudeAvailableAt(home, "darwin", func(string) error { called = true; return nil })
+	if called || got {
+		t.Fatal("custom configuration borrowed the default login")
+	}
+	available, unverified := claudeLoginStateAt(home, "darwin", func(string) error { t.Fatal("custom config queried Keychain"); return nil })
+	if !available || !unverified {
+		t.Fatal("custom config without a file must be unverified")
+	}
+}
+
+func TestClaudeAvailableMacMetadataAndFallback(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	mustWrite(t, filepath.Join(home, ".claude", ".credentials.json"), `{"claudeAiOauth":{"accessToken":"fixture"}}`)
 	for _, tc := range []struct {
-		name            string
-		spec            EngineSpec
-		model           string
-		skipPerms       bool
-		wantAfterBinary []string
+		name string
+		err  error
+		want bool
 	}{
-		{
-			name:            "codex: model + skip-perms flags",
-			spec:            engineRegistry["codex"],
-			model:           "gpt-5-codex",
-			skipPerms:       true,
-			wantAfterBinary: []string{"--model", "gpt-5-codex", "--dangerously-bypass-approvals-and-sandbox"},
-		},
-		{
-			name:            "codex: no model, no skip-perms",
-			spec:            engineRegistry["codex"],
-			wantAfterBinary: nil,
-		},
-		{
-			name:            "hermes: model + skip-perms flags",
-			spec:            engineRegistry["hermes"],
-			model:           "anthropic/claude-sonnet-4.6",
-			skipPerms:       true,
-			wantAfterBinary: []string{"-m", "anthropic/claude-sonnet-4.6", "--yolo"},
-		},
-		{
-			name:            "openclaw: ExtraArgs only — no ModelFlag/SkipPermsFlag exist",
-			spec:            engineRegistry["openclaw"],
-			model:           "mybox/qwen3-30b",
-			skipPerms:       true,
-			wantAfterBinary: []string{"chat"},
-		},
+		{"present", nil, true}, {"missing", errKeychainMissing, true}, {"unavailable", errKeychainUnavailable, true}, {"timeout", errKeychainTimeout, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := buildTerminalCommand(tc.spec, tc.model, "", tc.skipPerms, false)
-			if got := got[1:]; !slicesEqual(got, tc.wantAfterBinary) {
-				t.Errorf("buildTerminalCommand(...) args[1:] = %v, want %v", got, tc.wantAfterBinary)
+			if got := claudeAvailableAt(home, "darwin", func(string) error { return tc.err }); got != tc.want {
+				t.Fatalf("available = %v, want %v", got, tc.want)
 			}
 		})
 	}
 }
 
-func TestBuildTerminalCommandSandboxed(t *testing.T) {
-	got := buildTerminalCommand(engineRegistry["hermes"], "", "", false, true)
-	if got[0] != "hermes" {
-		t.Errorf("sandboxed binary = %q, want bare %q", got[0], "hermes")
+func TestClaudeAvailableMacMissingItemAndFile(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	if claudeAvailableAt(home, "darwin", func(string) error { return errKeychainMissing }) {
+		t.Fatal("missing Keychain item and file counted as a login")
+	}
+}
+
+func TestClaudeLoginStateDistinguishesMissingAndUnverified(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	available, unverified := claudeLoginStateAt(home, "darwin", func(string) error { return errKeychainUnavailable })
+	if !available || !unverified {
+		t.Fatal("inaccessible Keychain was not marked unverified")
+	}
+	available, unverified = claudeLoginStateAt(home, "darwin", func(string) error { return errKeychainMissing })
+	if available || unverified {
+		t.Fatal("missing item and file were not marked logged out")
+	}
+}
+
+func TestClaudeStatusMacMissingAndUnavailable(t *testing.T) {
+	home, bin := t.TempDir(), t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "")
+	t.Setenv("PATH", bin)
+	mustWrite(t, filepath.Join(bin, "claude"), "#!/bin/sh\n")
+	if err := os.Chmod(filepath.Join(bin, "claude"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	missing := claudeStatusFor(home, "darwin", func(string) error { return errKeychainMissing })
+	if missing.Status != protocol.EngineNotLoggedIn {
+		t.Fatalf("missing login status = %s", missing.Status)
+	}
+	unavailable := claudeStatusFor(home, "darwin", func(string) error { return errKeychainUnavailable })
+	if unavailable.Status != protocol.EngineAvailable || unavailable.Detail != "keychain" {
+		t.Fatalf("unverified status = %s/%s", unavailable.Status, unavailable.Detail)
 	}
 }

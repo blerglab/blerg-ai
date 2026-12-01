@@ -1,5 +1,5 @@
-# golangci-lint v2 configuration: the one lint gate for all four Go modules
-# (contracts, core, board, runner). CI and `make lint` both use this file.
+# golangci-lint v2 configuration: production modules and verification tooling.
+# CI and `make lint` both use this file.
 #
 # The set is chosen to catch bugs, not to police style:
 #   - correctness: errcheck, govet, staticcheck, ineffassign, unused
@@ -102,6 +102,13 @@ linters:
       # in CI's lint job, present after a local `npm ci`.
       - node_modules
     rules:
+      # coreauth Verify is synchronous; only an unknown signing key triggers a
+      # bounded (10 s), rate-limited key refresh derived from the client's own
+      # lifetime context, which one request must not cancel (BLG-849).
+      - linters:
+          - contextcheck
+        path: (runner|board)/internal/
+        text: "(->|`)Verify` should pass the context parameter"
       # Tests keep govet, staticcheck, unused and the rest. They are exempt
       # only from the security scanner and from the checks that fire on
       # short-lived fixture plumbing (unchecked cleanup, unclosed bodies,

@@ -103,14 +103,20 @@ var runtimeFenceTimeout = 5 * time.Second
 // transaction owns only its advisory lock; application handlers keep using
 // the independent main pool. Cancellation bounds DB waits and handler I/O.
 func WithRuntimeLaunchFence(parent context.Context, main *pgxpool.Pool, session string, fn func(context.Context) error) error {
-	return withAuthorityFence(parent, main, session, 876433, fn)
+	return withAuthorityFence(parent, main, session, 876433, false, fn)
 }
 
-func withAuthorityFence(parent context.Context, main *pgxpool.Pool, session string, namespace int64, fn func(context.Context) error) error {
+// authorityFenceContext owns the deadline policy separately from SQL acquisition
+// and callback cleanup, so its exact duration can be checked under virtual time.
+func authorityFenceContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(parent, runtimeFenceTimeout)
+}
+
+func withAuthorityFence(parent context.Context, main *pgxpool.Pool, session string, namespace int64, shared bool, fn func(context.Context) error) error {
 	if main == nil {
 		return ErrTokenInvalid
 	}
-	ctx, cancel := context.WithTimeout(parent, runtimeFenceTimeout)
+	ctx, cancel := authorityFenceContext(parent)
 	defer cancel()
 	pool, err := runtimeFencePool(ctx, main)
 	if err != nil {
@@ -125,7 +131,11 @@ func withAuthorityFence(parent context.Context, main *pgxpool.Pool, session stri
 		defer cancelCleanup()
 		_ = tx.Rollback(cleanup)
 	}()
-	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text,$2))`, session, namespace); err != nil {
+	query := `SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text,$2))`
+	if shared {
+		query = `SELECT pg_advisory_xact_lock_shared(hashtextextended($1::uuid::text,$2))`
+	}
+	if _, err = tx.Exec(ctx, query, session, namespace); err != nil {
 		return fmt.Errorf("%w: %w", ErrRuntimeFenceBusy, err)
 	}
 	if err = fn(ctx); err != nil {

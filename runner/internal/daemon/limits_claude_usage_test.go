@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -77,6 +78,8 @@ func newUsageFixture(t *testing.T) *usageFixture {
 	f.cred = filepath.Join(t.TempDir(), ".credentials.json")
 	f.writeCred(f.now.Add(time.Hour), 0o600)
 	src := newClaudeUsageSource("test")
+	src.keychainIdentity = func() (string, string, error) { return homeDir(), os.Getenv("USER"), nil }
+	src.keychainAccess = &keychainAccess{now: time.Now}
 	src.allowPlainHTTP = true
 	src.credPath = func() string { return f.cred }
 	src.url = srv.URL + "/api/oauth/usage"
@@ -633,5 +636,270 @@ func TestClaudeUsageSpendReportCarriesNoAmounts(t *testing.T) {
 		if strings.Contains(string(raw), leak) {
 			t.Fatalf("report mentions %q: %s", leak, raw)
 		}
+	}
+}
+
+// The macOS daemon prefers the login Keychain over a stale credential file.
+func TestClaudeUsageMacKeychainPreferred(t *testing.T) {
+	f := newUsageFixture(t)
+	security := filepath.Join(t.TempDir(), "security")
+	script := `#!/bin/sh
+[ "$1" = find-generic-password ] && [ "$2" = -s ] && [ "$3" = "Claude Code-credentials" ] && [ "$4" = -a ] && [ "$5" = "$USER" ] && [ "$6" = -w ] && [ "$7" = "$HOME/Library/Keychains/login.keychain-db" ] || exit 9
+printf '%s' '{"claudeAiOauth":{"accessToken":"keychain-test-token","refreshToken":"keychain-refresh-canary","expiresAt":0}}'
+`
+	if err := os.WriteFile(security, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.src.platform, f.src.securityCommand = "darwin", security
+	_, err := f.read()
+	if err != nil {
+		t.Fatalf("usage read failed: %v", err)
+	}
+	f.hdrMu.Lock()
+	got := f.gotHdr.Get("Authorization")
+	f.hdrMu.Unlock()
+	if got != "Bearer keychain-test-token" {
+		t.Fatal("usage did not use the Keychain token")
+	}
+	if strings.Contains(f.logText(), "keychain-refresh-canary") || strings.Contains(f.logText(), "keychain-test-token") {
+		t.Fatal("Keychain credential leaked to logs")
+	}
+}
+
+func TestClaudeUsageMacKeychainFailureDoesNotUseStaleFile(t *testing.T) {
+	f := newUsageFixture(t)
+	security := filepath.Join(t.TempDir(), "security")
+	script := "#!/bin/sh\nprintf '%s' 'secret-canary' >&2\nexit 51\n"
+	if err := os.WriteFile(security, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.src.platform, f.src.securityCommand = "darwin", security
+	_, err := f.read()
+	if err == nil || f.calls.Load() != 0 {
+		t.Fatal("unavailable Keychain used a stale file")
+	}
+	if strings.Contains(f.logText(), "secret-canary") || strings.Contains(err.Error(), "secret-canary") {
+		t.Fatal("Keychain diagnostic leaked")
+	}
+}
+
+func TestClaudeUsageMacKeychainMissingFallsBack(t *testing.T) {
+	f := newUsageFixture(t)
+	security := filepath.Join(t.TempDir(), "security")
+	if err := os.WriteFile(security, []byte("#!/bin/sh\nexit 44\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.src.platform, f.src.securityCommand = "darwin", security
+	_, err := f.read()
+	if err != nil || f.calls.Load() != 1 {
+		t.Fatalf("missing item did not fall back: %v", err)
+	}
+}
+
+func TestClaudeUsageMacKeychainRejectsInvalidAndDoesNotLeak(t *testing.T) {
+	for _, body := range []string{"garbage-secret-canary", "0x736563726574", `{"claudeAiOauth":{"accessToken":"fixture"}}` + strings.Repeat(" ", claudeCredentialsMax)} {
+		t.Run(fmt.Sprintf("length-%d", len(body)), func(t *testing.T) {
+			f := newUsageFixture(t)
+			// Fake stdout comes from a private fixture, never the real Keychain.
+			dir := t.TempDir()
+			data := filepath.Join(dir, "data")
+			if err := os.WriteFile(data, []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			security := filepath.Join(dir, "security")
+			if err := os.WriteFile(security, []byte("#!/bin/sh\ncat '"+data+"'\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			f.src.platform, f.src.securityCommand = "darwin", security
+			_, err := f.read()
+			if err == nil || f.calls.Load() != 0 {
+				t.Fatal("invalid Keychain data was accepted")
+			}
+			if strings.Contains(err.Error()+f.logText(), "secret-canary") {
+				t.Fatal("Keychain output leaked")
+			}
+		})
+	}
+}
+
+func TestClaudeUsageMacNamedLoginDoesNotUseKeychain(t *testing.T) {
+	f := newUsageFixture(t)
+	f.src.platform, f.src.securityCommand, f.src.keychainDisabled = "darwin", filepath.Join(t.TempDir(), "absent"), true
+	_, err := f.read()
+	if err != nil || f.calls.Load() != 1 {
+		t.Fatalf("named login did not use its file: %v", err)
+	}
+}
+
+func TestClaudeKeychainMetadataUsesNoPasswordOption(t *testing.T) {
+	home := t.TempDir()
+	security := filepath.Join(t.TempDir(), "security")
+	script := `#!/bin/sh
+[ "$1" = find-generic-password ] && [ "$2" = -s ] && [ "$3" = "Claude Code-credentials" ] && [ "$4" = -a ] && [ "$5" = fixture ] && [ "$6" = "$HOME/Library/Keychains/login.keychain-db" ] && [ "$#" = 6 ] || exit 9
+`
+	if err := os.WriteFile(security, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	output, err := keychainLookup(context.Background(), security, home, "fixture", false)
+	clear(output)
+	if err != nil {
+		t.Fatalf("metadata lookup failed: %v", err)
+	}
+}
+
+func TestClaudeKeychainCancelledHasSafeTimeout(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := keychainLookup(ctx, "/not/executed", t.TempDir(), "fixture", true)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled lookup: %v", err)
+	}
+}
+
+func TestClaudeUsageMacCustomConfigDoesNotReadKeychain(t *testing.T) {
+	f := newUsageFixture(t)
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	f.src.platform, f.src.securityCommand = "darwin", filepath.Join(t.TempDir(), "absent")
+	_, err := f.read()
+	if err != nil || f.calls.Load() != 1 {
+		t.Fatalf("custom configuration did not use its file: %v", err)
+	}
+	f.later(time.Minute)
+	_, _ = f.read()
+	if strings.Count(f.logText(), "custom Claude config directory") != 1 {
+		t.Fatal("custom configuration was logged repeatedly")
+	}
+}
+
+func TestClaudeUsageMacDeniedDoesNotRetryUntilRestart(t *testing.T) {
+	f := newUsageFixture(t)
+	dir := t.TempDir()
+	marker, security := filepath.Join(dir, "calls"), filepath.Join(dir, "security")
+	script := "#!/bin/sh\nprintf x >> '" + marker + "'\nexit 51\n"
+	if err := os.WriteFile(security, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.src.platform, f.src.securityCommand = "darwin", security
+	_, _ = f.read()
+	f.later(time.Minute)
+	_, _ = f.read()
+	b, err := os.ReadFile(marker)
+	if err != nil || string(b) != "x" {
+		t.Fatal("denied Keychain lookup was retried")
+	}
+}
+
+func TestClaudeKeychainMetadataCacheAndSharedStop(t *testing.T) {
+	for _, tc := range []struct{ name, exit, want string }{{"success", "0", "xx"}, {"denied", "51", "x"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			marker, security := filepath.Join(dir, "calls"), filepath.Join(dir, "security")
+			script := "#!/bin/sh\nprintf x >> '" + marker + "'\nexit " + tc.exit + "\n"
+			if err := os.WriteFile(security, []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			access := &keychainAccess{now: func() time.Time { return now }}
+			_ = access.metadata(context.Background(), security, dir, "fixture")
+			_ = access.metadata(context.Background(), security, dir, "fixture")
+			now = now.Add(usageLimitsInterval)
+			if tc.exit == "51" {
+				_, _ = access.credential(context.Background(), security, dir, "fixture")
+			} else {
+				_ = access.metadata(context.Background(), security, dir, "fixture")
+			}
+			b, err := os.ReadFile(marker)
+			if err != nil || string(b) != tc.want {
+				t.Fatalf("lookup count = %d, want %d", len(b), len(tc.want))
+			}
+		})
+	}
+}
+
+func TestClaudeKeychainUsesThreeSecondTimeout(t *testing.T) {
+	var got time.Duration
+	fakeClock := func(parent context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+		got = d
+		ctx, cancel := context.WithCancel(parent)
+		cancel()
+		return ctx, func() {}
+	}
+	_, err := keychainLookupWithTimeout(context.Background(), "/not/executed", t.TempDir(), "fixture", true, fakeClock)
+	if got != 3*time.Second || !errors.Is(err, errKeychainTimeout) {
+		t.Fatalf("timeout duration = %v, error = %v", got, err)
+	}
+}
+
+func TestClaudeUsageCancelledCallerDoesNotStopKeychain(t *testing.T) {
+	f := newUsageFixture(t)
+	dir := t.TempDir()
+	security := filepath.Join(dir, "security")
+	script := `#!/bin/sh
+printf '%s' '{"claudeAiOauth":{"accessToken":"fixture","expiresAt":0}}'
+`
+	if err := os.WriteFile(security, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.src.platform, f.src.securityCommand = "darwin", security
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _ = f.src.read(ctx)
+	if f.calls.Load() != 0 {
+		t.Fatal("cancelled caller contacted usage endpoint")
+	}
+	if _, err := f.read(); err != nil || f.calls.Load() != 1 {
+		t.Fatalf("cancelled caller stopped subsequent lookup: %v", err)
+	}
+}
+
+func TestClaudeKeychainUsageDenialStopsMetadata(t *testing.T) {
+	dir := t.TempDir()
+	marker, security := filepath.Join(dir, "calls"), filepath.Join(dir, "security")
+	if err := os.WriteFile(security, []byte("#!/bin/sh\nprintf x >> '"+marker+"'\nexit 51\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	access := &keychainAccess{now: time.Now}
+	_, _ = access.credential(context.Background(), security, dir, "fixture")
+	_ = access.metadata(context.Background(), security, dir, "fixture")
+	b, err := os.ReadFile(marker)
+	if err != nil || string(b) != "x" {
+		t.Fatal("metadata retried a denied usage lookup")
+	}
+}
+
+func TestClaudeKeychainSystemIdentityIgnoresLaunchEnvironment(t *testing.T) {
+	t.Setenv("HOME", "/environment/home")
+	t.Setenv("USER", "environment-user")
+	home, account, err := claudeKeychainIdentity(func() (*user.User, error) {
+		return &user.User{Username: "system-user", HomeDir: "/system/home"}, nil
+	})
+	if err != nil || home != "/system/home" || account != "system-user" {
+		t.Fatalf("system identity was not selected: home=%q account=%q err=%v", home, account, err)
+	}
+}
+
+func TestClaudeUsageMacUsesSystemIdentityForSecurity(t *testing.T) {
+	f := newUsageFixture(t)
+	t.Setenv("HOME", "/launch/environment/home")
+	t.Setenv("USER", "launch-user")
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	systemHome := t.TempDir()
+	security := filepath.Join(t.TempDir(), "security")
+	script := `#!/bin/sh
+[ "$5" = system-user ] && [ "$7" = "$HOME/Library/Keychains/login.keychain-db" ] && [ "$HOME" != /launch/environment/home ] || exit 9
+printf '%s' '{"claudeAiOauth":{"accessToken":"system-identity-token","expiresAt":0}}'
+`
+	if err := os.WriteFile(security, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.src.platform, f.src.securityCommand = "darwin", security
+	f.src.keychainIdentity = func() (string, string, error) { return systemHome, "system-user", nil }
+	if _, err := f.read(); err != nil {
+		t.Fatalf("usage read failed: %v", err)
+	}
+	f.hdrMu.Lock()
+	defer f.hdrMu.Unlock()
+	if f.gotHdr.Get("Authorization") != "Bearer system-identity-token" {
+		t.Fatal("system identity did not select the Keychain credential")
 	}
 }

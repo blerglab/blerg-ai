@@ -24,7 +24,7 @@ func ProbeCommand(ctx context.Context, command Command) error {
 	defer cancel()
 	args := append(append([]string(nil), command.Args...), "--probe")
 	cmd := exec.CommandContext(call, command.Executable, args...) //nolint:gosec // fixed trusted daemon/pod/container executable, no browser argv
-	cmd.Env = transportEnvironment()
+	cmd.Env = transportEnvironment(command)
 	cmd.Stderr = io.Discard
 	read, err := cmd.StdoutPipe()
 	if err != nil {
@@ -40,10 +40,17 @@ func ProbeCommand(ctx context.Context, command Command) error {
 	}
 	return nil
 }
-func transportEnvironment() []string {
+func transportEnvironment(command Command) []string {
 	environment := []string{"PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8"}
 	if home, err := os.UserHomeDir(); err == nil {
 		environment = append(environment, "HOME="+home)
+	}
+	if command.Container != "" {
+		for _, key := range []string{"DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY"} {
+			if value, ok := os.LookupEnv(key); ok {
+				environment = append(environment, key+"="+value)
+			}
+		}
 	}
 	return environment
 }

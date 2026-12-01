@@ -9,15 +9,18 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
-	"log"
+	"errors"
+	"log/slog"
 	"net/http"
 	"sync"
 	"time"
 
+	"github.com/blerglab/blerg-ai/contracts/failurelog"
 	"github.com/blerglab/blerg-ai/contracts/identity"
 )
 
 const (
+	jwksRetryInterval          = 3 * time.Second
 	jwksRefreshInterval        = 5 * time.Minute
 	revocationsRefreshInterval = 60 * time.Second
 	// staleCeiling is how long the revocation list can go unrefreshed before
@@ -39,11 +42,15 @@ type revocationEntry struct {
 // Client polls blerg-core for its signing keys and revocation list, and
 // implements identity.RevocationChecker for use with identity.Verify.
 type Client struct {
-	baseURL   string
-	http      *http.Client
-	cancel    context.CancelFunc
+	baseURL string
+	http    *http.Client
+	cancel  context.CancelFunc
+	// life is the client's own lifetime context; on-demand key refreshes derive from it.
+	life      context.Context
 	refreshes sync.WaitGroup
 
+	jwksMu        sync.Mutex
+	jwksLast      time.Time
 	mu            sync.RWMutex
 	keys          identity.KeySet
 	revoked       identity.RevocationSet // kind+":"+value → revoked_at
@@ -72,17 +79,18 @@ func newClient(parent context.Context, baseURL string, jwksInterval, revocations
 	}
 	ctx, cancel := context.WithCancel(parent)
 	c := &Client{
+		life:    ctx,
 		baseURL: baseURL,
-		http:    &http.Client{Timeout: requestTimeout},
+		http:    &http.Client{Timeout: requestTimeout, Transport: failurelog.Default.Transport("runner", "core", nil)},
 		cancel:  cancel,
 		keys:    identity.KeySet{},
 		revoked: identity.RevocationSet{},
 	}
-	c.refreshJWKS(ctx)
+	c.tryRefreshJWKS(ctx)
 	c.refreshRevocations(ctx)
 	c.refreshes.Add(2)
-	go c.loop(ctx, jwksInterval, c.refreshJWKS)
-	go c.loop(ctx, revocationsInterval, c.refreshRevocations)
+	go c.retryLoop(ctx, jwksInterval, jwksRetryInterval, func() bool { return len(c.KeySet()) == 0 }, c.tryRefreshJWKS)
+	go c.retryLoop(ctx, revocationsInterval, jwksRetryInterval, func() bool { c.mu.RLock(); defer c.mu.RUnlock(); return c.revocationsAt.IsZero() }, c.refreshRevocations)
 	return c
 }
 
@@ -115,6 +123,51 @@ func (c *Client) loop(ctx context.Context, interval time.Duration, fn func(conte
 	}
 }
 
+// retryLoop polls quickly only until the initial data has been obtained.
+func (c *Client) retryLoop(ctx context.Context, interval, retry time.Duration, missing func() bool, fn func(context.Context)) {
+	defer c.refreshes.Done()
+	for {
+		delay := interval
+		if missing() {
+			delay = retry
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+			if ctx.Err() != nil {
+				return
+			}
+			fn(ctx)
+		}
+	}
+}
+
+// tryRefreshJWKS serializes and rate-limits all key refresh paths.
+func (c *Client) tryRefreshJWKS(ctx context.Context) {
+	c.jwksMu.Lock()
+	defer c.jwksMu.Unlock()
+	if time.Since(c.jwksLast) < jwksRetryInterval {
+		return
+	}
+	c.jwksLast = time.Now()
+	c.refreshJWKS(ctx)
+}
+
+// Verify retries unknown keys once after a bounded, shared refresh.
+func (c *Client) Verify(raw, audience string, sensitive func(string) bool) (identity.Principal, error) {
+	p, err := identity.Verify(raw, audience, c.KeySet(), c, sensitive)
+	if errors.Is(err, identity.ErrUnknownKid) {
+		ctx, cancel := context.WithTimeout(c.life, httpTimeout)
+		defer cancel()
+		c.tryRefreshJWKS(ctx)
+		return identity.Verify(raw, audience, c.KeySet(), c, sensitive)
+	}
+	return p, err
+}
+
 // KeySet returns the current cached JWKS, safe for concurrent use with the
 // background refresh loop (identity.Verify only reads from it).
 func (c *Client) KeySet() identity.KeySet {
@@ -131,7 +184,7 @@ func (c *Client) refreshJWKS(ctx context.Context) {
 	var raw map[string]string
 	if err := c.getJSON(ctx, "/.well-known/jwks", &raw); err != nil {
 		if !c.jwksErrLogged {
-			log.Printf("coreauth: jwks fetch failed (will retry): %v", err)
+			failurelog.Default.Event("runner:core-jwks-fetch", slog.LevelError, "component", "runner", "upstream", "core", "stage", "JWKS fetch", "cause", failurelog.Cause(err))
 			c.jwksErrLogged = true
 		}
 		return
@@ -140,7 +193,7 @@ func (c *Client) refreshJWKS(ctx context.Context) {
 	for kid, b64 := range raw {
 		pub, err := base64.RawURLEncoding.DecodeString(b64)
 		if err != nil || len(pub) != ed25519.PublicKeySize {
-			log.Printf("coreauth: skipping malformed jwks entry kid=%s", kid)
+			failurelog.Default.Event("runner:core-jwks-key", slog.LevelError, "component", "runner", "upstream", "core", "stage", "JWKS invalid key", "cause", failurelog.Cause(err))
 			continue
 		}
 		keys[kid] = ed25519.PublicKey(pub)
@@ -156,7 +209,7 @@ func (c *Client) refreshRevocations(ctx context.Context) {
 	var entries []revocationEntry
 	if err := c.getJSON(ctx, "/revocations", &entries); err != nil {
 		if !c.revErrLogged {
-			log.Printf("coreauth: revocations fetch failed (will retry): %v", err)
+			failurelog.Default.Event("runner:core-revocations-fetch", slog.LevelError, "component", "runner", "upstream", "core", "stage", "revocations fetch", "cause", failurelog.Cause(err))
 			c.revErrLogged = true
 		}
 		return

@@ -1,6 +1,7 @@
 package coreauth
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -199,5 +201,84 @@ func TestClientRevocationScopedByIssuedAt(t *testing.T) {
 	c.revMu.RUnlock()
 	if !dead {
 		t.Fatal("kid revocation must apply regardless of iat")
+	}
+}
+
+func TestRecoverKeysAndLimitUnknownKids(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	var up atomic.Bool
+	var calls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/jwks", func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if !up.Load() {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"known": base64.RawURLEncoding.EncodeToString(pub)})
+	})
+	mux.HandleFunc("/revocations", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("[]")) })
+	s := httptest.NewServer(mux)
+	defer s.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := NewClient(s.URL)
+	c.Start(ctx)
+	up.Store(true)
+	good := mint(t, priv, "known", identity.Claims{Sub: "a", Aud: "blerg-board", Kind: "service", ExpiresAt: time.Now().Unix() + 60})
+	deadline := time.NewTimer(8 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if _, err := c.Verify(good); err == nil {
+			break
+		}
+		select {
+		case <-deadline.C:
+			t.Fatal("key recovery exceeded eight seconds")
+		case <-ticker.C:
+		}
+	}
+	before := calls.Load()
+	unknown := mint(t, priv, "missing", identity.Claims{Aud: "blerg-board", ExpiresAt: time.Now().Unix() + 60})
+	for i := 0; i < 100; i++ {
+		if _, err := c.Verify(unknown); !errors.Is(err, identity.ErrUnknownKid) {
+			t.Fatalf("unknown key: %v", err)
+		}
+	}
+	if n := calls.Load() - before; n > 1 {
+		t.Fatalf("unknown key flood caused %d requests", n)
+	}
+}
+
+func TestStartupRetriesWithoutRequests(t *testing.T) {
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	var up atomic.Bool
+	recovered := make(chan struct{}, 1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/jwks", func(w http.ResponseWriter, _ *http.Request) {
+		if !up.Load() {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"known": base64.RawURLEncoding.EncodeToString(pub)})
+		select {
+		case recovered <- struct{}{}:
+		default:
+		}
+	})
+	mux.HandleFunc("/revocations", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("[]")) })
+	s := httptest.NewServer(mux)
+	defer s.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := NewClient(s.URL)
+	c.Start(ctx)
+	up.Store(true)
+	select {
+	case <-recovered:
+	case <-time.After(8 * time.Second):
+		t.Fatal("startup retry did not happen")
 	}
 }

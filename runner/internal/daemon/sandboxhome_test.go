@@ -470,22 +470,6 @@ func TestReleaseSandboxHome(t *testing.T) {
 	}
 }
 
-// A sandboxed terminal brought back after a restart resumes from the transcript in its own home.
-func TestSandboxTranscriptExists(t *testing.T) {
-	home := sandboxHomeFixture(t)
-	sb, err := prepareSandboxHome("s-term", home, "", sandboxEnginesFor("", ""))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sandboxTranscriptExists("s-term") {
-		t.Fatal("no transcript yet")
-	}
-	writeFile(t, filepath.Join(sb, "claude", "projects", "-workspace", "s-term.jsonl"), "{}\n")
-	if !sandboxTranscriptExists("s-term") {
-		t.Fatal("the transcript in the session's home was not found")
-	}
-}
-
 func writeFile(t *testing.T, path, body string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -745,5 +729,35 @@ func TestGrantHomePluginFIFOFailsFast(t *testing.T) {
 	}
 	if raw, _ := os.ReadFile(filepath.Join(grant, "keep.json")); string(raw) != `{"keep":true}` {
 		t.Fatalf("the link's target was rewritten: %s", raw)
+	}
+}
+
+func TestSandboxDoesNotCopyKeychainOnlyClaudeLogin(t *testing.T) {
+	home := sandboxHomeFixture(t)
+	if err := os.Remove(filepath.Join(home, ".claude", claudeCredentialsN)); err != nil {
+		t.Fatal(err)
+	}
+	sb, err := prepareSandboxHome("s-keychain-only", home, filepath.Join(home, ".codex"), sandboxEnginesFor("", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(sb, "claude", claudeCredentialsN)); !os.IsNotExist(err) {
+		t.Fatalf("unexpected sandbox credential: %v", err)
+	}
+}
+
+func TestSandboxCopiesCustomClaudeCredentialFile(t *testing.T) {
+	home := sandboxHomeFixture(t)
+	custom := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", custom)
+	writeFile(t, filepath.Join(custom, claudeCredentialsN), claudeCredFixture("custom-access", "custom-refresh", time.Now().Add(time.Hour)))
+	sb, err := prepareSandboxHome("s-custom-claude", home, filepath.Join(home, ".codex"), sandboxEnginesFor("", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := readJSONFile(t, filepath.Join(sb, "claude", claudeCredentialsN))
+	oauth, _ := doc["claudeAiOauth"].(map[string]any)
+	if oauth["accessToken"] != "custom-access" {
+		t.Fatal("sandbox did not use selected credential file")
 	}
 }
